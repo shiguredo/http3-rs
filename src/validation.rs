@@ -322,6 +322,33 @@ fn is_valid_reg_name(host: &[u8]) -> bool {
     true
 }
 
+/// IPvFuture の後半に使える文字か (RFC 3986 Section 3.2.2)
+///
+/// unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+/// sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+/// IPvFuture の後半には ":" も使える。
+fn is_ipvfuture_tail_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+        )
+}
+
 /// IPv6address の括弧内が妥当な文字で構成されているかを検証する (RFC 3986 Section 3.2.2)
 ///
 /// IP-literal = "[" ( IPv6address / IPvFuture ) "]"
@@ -331,21 +358,16 @@ fn is_valid_ip_literal_content(content: &[u8]) -> bool {
         return false;
     }
     // IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
-    if content[0] == b'v' {
-        return content.len() >= 4
-            && content[1..].contains(&b'.')
-            && content[1..].iter().all(|&b| {
-                b.is_ascii_hexdigit()
-                    || b == b'.'
-                    || b == b':'
-                    || b == b'-'
-                    || b == b'_'
-                    || b == b'~'
-                    || matches!(
-                        b,
-                        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
-                    )
-            });
+    // ABNF のリテラルは大文字小文字を区別しないため "V" も受理する。
+    if content[0] == b'v' || content[0] == b'V' {
+        let rest = &content[1..];
+        let Some(dot) = rest.iter().position(|&b| b == b'.') else {
+            return false;
+        };
+        return dot > 0
+            && dot + 1 < rest.len()
+            && rest[..dot].iter().all(|&b| b.is_ascii_hexdigit())
+            && rest[dot + 1..].iter().all(|&b| is_ipvfuture_tail_char(b));
     }
     // IPv6address: HEXDIG / ":" / "." (IPv4-mapped 用)
     content
