@@ -8,6 +8,6 @@
     "test": "node run.mjs"
   },
   "dependencies": {
-    "playwright": "^1.63.0"
+    "playwright": "1.65.1"
   }
 }
