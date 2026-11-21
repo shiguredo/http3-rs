@@ -1437,3 +1437,45 @@ fn test_protocol_space_is_malformed() {
     let headers = ext_connect_headers(b"web transport");
     assert!(validate_request_headers(&headers).is_err());
 }
+
+#[test]
+fn test_ipvfuture_authority() {
+    // RFC 3986: IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+    // ABNF のリテラルは大文字小文字を区別しない
+    for valid in [
+        b"[v1.xyz]".as_slice(),
+        b"[V1.abc]",
+        b"[v1.a:b_c-d~e]",
+        b"[vF.1]",
+    ] {
+        let headers = vec![
+            wire_header(b":method", b"GET"),
+            wire_header(b":scheme", b"https"),
+            wire_header(b":path", b"/"),
+            wire_header(b"host", valid),
+        ];
+        assert!(
+            validate_request_headers(&headers).is_ok(),
+            "正当な IPvFuture を受理すること: {valid:?}"
+        );
+    }
+
+    for invalid in [
+        b"[v1.]".as_slice(),
+        b"[v.abc]",
+        b"[vG.abc]",
+        b"[v1.abc%20]",
+        b"[v1]",
+    ] {
+        let headers = vec![
+            wire_header(b":method", b"GET"),
+            wire_header(b":scheme", b"https"),
+            wire_header(b":path", b"/"),
+            wire_header(b"host", invalid),
+        ];
+        assert!(
+            validate_request_headers(&headers).is_err(),
+            "不正な IPvFuture を拒否すること: {invalid:?}"
+        );
+    }
+}
