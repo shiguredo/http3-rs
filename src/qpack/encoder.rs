@@ -158,12 +158,17 @@ impl DynamicEncoder {
     /// 動的テーブル容量を設定
     ///
     /// `capacity` が `max_table_capacity` を超える場合は `CapacityExceeded` を返す。
-    /// `capacity = 0` は常に許可する (RFC 9204 Section 3.2.3)。
+    /// 未 ack のフィールドセクションが参照するエントリを削除しないと容量に
+    /// 収まらない場合は `EvictionBlocked` を返し、容量を変更しない
+    /// (RFC 9204 Section 3.2.2 / 4.3.1)。`capacity = 0` も、参照中エントリを
+    /// 削除しないと収まらない場合は拒否する。
     pub fn set_table_capacity(&mut self, capacity: u64) -> Result<(), QpackError> {
         if capacity > self.max_table_capacity {
             return Err(QpackError::CapacityExceeded);
         }
-        self.table.set_capacity(capacity);
+        if !self.table.try_set_capacity(capacity) {
+            return Err(QpackError::EvictionBlocked);
+        }
         Ok(())
     }
 
@@ -266,6 +271,8 @@ impl DynamicEncoder {
             .max()
             .unwrap_or(0);
         self.table.set_eviction_limit(max_ric);
+        // ack で limit が下がったら、現在の容量に収まるまで削除する
+        self.table.evict_to_fit_now();
     }
 
     /// ヘッダーリストをエンコード
@@ -988,5 +995,44 @@ mod tests {
         assert_eq!(len, 1);
         // 0x80 | 1 = 0x81 (10000001)
         assert_eq!(buf[0], 0x81);
+    }
+    /// RFC 9204 Section 3.2.2 / 4.3.1: 未 ack セクションが参照するエントリを
+    /// 削除しないと容量に収まらない場合、容量変更を拒否する
+    #[test]
+    fn test_set_table_capacity_rejected_when_eviction_blocked() {
+        let mut encoder = DynamicEncoder::new();
+        encoder.set_max_table_capacity(4096);
+        encoder
+            .set_table_capacity(200)
+            .expect("test: capacity within max");
+        encoder.set_peer_max_blocked_streams(100);
+
+        encoder.insert(b"name1".to_vec(), b"value1".to_vec());
+        encoder.insert(b"name2".to_vec(), b"value2".to_vec());
+        encoder.insert(b"name3".to_vec(), b"value3".to_vec());
+        assert_eq!(encoder.table().current_size(), 129);
+
+        // RIC=1 の未 ack セクションが abs=0 を参照している
+        encoder.track_section(0, 1);
+        assert_eq!(
+            encoder.set_table_capacity(50),
+            Err(QpackError::EvictionBlocked)
+        );
+        assert_eq!(encoder.table().max_capacity(), 200);
+        assert_eq!(encoder.table().current_size(), 129);
+
+        // 容量 0 も参照中エントリを削除できないため拒否される
+        assert_eq!(
+            encoder.set_table_capacity(0),
+            Err(QpackError::EvictionBlocked)
+        );
+
+        // ack で limit が下がれば容量変更できる
+        encoder.ack_section(0).expect("test: tracked section");
+        encoder
+            .set_table_capacity(50)
+            .expect("test: eviction is allowed after ack");
+        assert_eq!(encoder.table().max_capacity(), 50);
+        assert!(encoder.table().current_size() <= 50);
     }
 }

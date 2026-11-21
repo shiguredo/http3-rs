@@ -296,6 +296,11 @@ pub enum QpackError {
     /// RFC 9204 Section 3.2.3: エンコーダーは最大テーブル容量を超える
     /// 動的テーブル容量を設定してはならない。
     CapacityExceeded,
+    /// 未 ack のフィールドセクションが参照するエントリのため容量を縮小できない
+    ///
+    /// RFC 9204 Section 3.2.2 / 4.3.1: 容量の縮小で evict 不可のエントリを
+    /// 削除してはならない。削除が必要な場合は容量変更を延期する。
+    EvictionBlocked,
 }
 
 impl fmt::Display for QpackError {
@@ -309,6 +314,12 @@ impl fmt::Display for QpackError {
                 write!(f, "dynamic table disabled (max capacity is zero)")
             }
             Self::CapacityExceeded => write!(f, "capacity exceeds maximum table capacity"),
+            Self::EvictionBlocked => {
+                write!(
+                    f,
+                    "capacity reduction requires evicting unacknowledged entries"
+                )
+            }
         }
     }
 }

@@ -150,8 +150,47 @@ impl DynamicTable {
     /// 容量を設定 (RFC 9204 Section 4.3.1)
     ///
     /// 容量が減少した場合、エントリをエビクトする。
+    /// `eviction_limit` が削除を妨げる場合でも容量だけを更新するため、
+    /// `current_size > max_capacity` になり得る。エンコーダーは
+    /// [`Self::try_set_capacity`] を使うこと。デコーダーは eviction limit を
+    /// 設定しないため、この関数をそのまま使える。
     pub fn set_capacity(&mut self, capacity: u64) {
         self.max_capacity = capacity;
+        self.evict_to_fit(0);
+    }
+
+    /// `eviction_limit` を守ったまま容量を設定できるかを判定する
+    fn can_evict_to_fit(&self, capacity: u64) -> bool {
+        let mut size = self.current_size;
+        // entries は先頭が最新なので、末尾 (最古) から順に削除対象を調べる
+        for entry in self.entries.iter().rev() {
+            if size <= capacity {
+                return true;
+            }
+            if entry.absolute_index < self.eviction_limit {
+                return false;
+            }
+            size -= entry.size();
+        }
+        size <= capacity
+    }
+
+    /// 参照中エントリを削除せずに容量を設定できる場合だけ変更する
+    ///
+    /// 成功した場合は `true`、削除が必要なエントリが保護されている場合は
+    /// `false` を返し、テーブルの状態を変えない。
+    pub fn try_set_capacity(&mut self, capacity: u64) -> bool {
+        if !self.can_evict_to_fit(capacity) {
+            return false;
+        }
+        self.set_capacity(capacity);
+        true
+    }
+
+    /// 現在の容量に収まるまでエビクションする
+    ///
+    /// 未 ack セクションの ack で `eviction_limit` が下がった後に呼ぶ。
+    pub fn evict_to_fit_now(&mut self) {
         self.evict_to_fit(0);
     }
 
@@ -590,7 +629,8 @@ mod tests {
         assert_eq!(table.dropped_count(), 1);
     }
 
-    /// RFC 9204 Section 2.1.1: eviction_limit は set_capacity にも適用される
+    /// RFC 9204 Section 3.2.2 / 4.3.1: 参照中エントリを削除しないと
+    /// 容量に収まらない場合、`try_set_capacity` は状態を変えずに失敗する
     #[test]
     fn test_eviction_limit_on_set_capacity() {
         let mut table = DynamicTable::with_capacity(200);
@@ -603,16 +643,17 @@ mod tests {
         // abs_index < 1 のエントリ (abs=0) を保護
         table.set_eviction_limit(1);
 
-        // 容量を縮小: eviction は末尾 (最古) から行われる
-        // abs=0 は eviction_limit で保護されているので evict できない
-        // → 容量オーバーのまま全エントリが残る
-        table.set_capacity(50);
+        // abs=0 を削除しないと容量 50 に収まらないため、容量変更は拒否される
+        assert!(!table.try_set_capacity(50));
+        assert_eq!(table.max_capacity(), 200);
+        assert_eq!(table.current_size(), 129);
         assert_eq!(table.len(), 3);
         assert_eq!(table.dropped_count(), 0);
 
-        // eviction_limit を解除すると eviction が進む
+        // eviction_limit を解除すると容量変更が成功し、エビクションが進む
         table.set_eviction_limit(0);
-        table.set_capacity(50);
+        assert!(table.try_set_capacity(50));
+        assert_eq!(table.max_capacity(), 50);
         assert_eq!(table.len(), 1);
         assert_eq!(table.dropped_count(), 2);
     }
