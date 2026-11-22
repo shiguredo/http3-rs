@@ -26,7 +26,7 @@ pub(crate) fn encode_string_with_prefix(
             let h_bit = 1u8 << prefix_bits;
             let offset =
                 integer::encode_integer(buf, huffman_len as u64, prefix_bits, prefix | h_bit)?;
-            huffman::encode(&mut buf[offset..], data)?;
+            huffman::encode_with_len(&mut buf[offset..], data, huffman_len)?;
             return Some(offset + huffman_len);
         }
     }
@@ -48,7 +48,7 @@ pub(crate) fn encode_string(buf: &mut [u8], data: &[u8], use_huffman: bool) -> O
         let huffman_len = huffman::encoded_len(data);
         if huffman_len < data.len() {
             let offset = integer::encode_integer(buf, huffman_len as u64, 7, 0x80)?;
-            huffman::encode(&mut buf[offset..], data)?;
+            huffman::encode_with_len(&mut buf[offset..], data, huffman_len)?;
             return Some(offset + huffman_len);
         }
     }

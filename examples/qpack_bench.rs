@@ -1,0 +1,237 @@
+//! QPACK の性能を `std::time::Instant` で計測する簡易ベンチマーク
+//!
+//! 依存クレートを追加しないため、criterion ではなく標準ライブラリだけで実装する。
+//! 計測対象は現実的なリクエストヘッダーセットと、動的テーブルを使うヘッダー列。
+//!
+//! 実行例:
+//!
+//! ```sh
+//! cargo run --release --example qpack_bench
+//! ```
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use shiguredo_http3::qpack::{
+    Decoder, DynamicDecoder, DynamicEncoder, Encoder, Header, find_static_entry, huffman, integer,
+};
+
+/// 計測するサンプル数
+const SAMPLES: usize = 5;
+
+/// 1 サンプルあたりの反復回数 (処理時間が短いものは多くする)
+const ITERS_STATIC: usize = 20_000;
+const ITERS_DYNAMIC: usize = 20_000;
+const ITERS_HUFFMAN: usize = 5_000;
+const ITERS_STATIC_SEARCH: usize = 100_000;
+const ITERS_INTEGER: usize = 200_000;
+
+/// 現実的なリクエストヘッダーセット
+fn request_headers() -> Vec<Header> {
+    vec![
+        Header::new(b":method", b"GET").expect("benchmark: valid header"),
+        Header::new(b":scheme", b"https").expect("benchmark: valid header"),
+        Header::new(b":authority", b"www.example.com").expect("benchmark: valid header"),
+        Header::new(b":path", b"/api/v1/items?page=2").expect("benchmark: valid header"),
+        Header::new(
+            b"user-agent",
+            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+              Chrome/120.0.0.0 Safari/537.36",
+        )
+        .expect("benchmark: valid header"),
+        Header::new(b"accept", b"application/json").expect("benchmark: valid header"),
+        Header::new(b"accept-encoding", b"gzip, deflate, br").expect("benchmark: valid header"),
+        Header::new(b"accept-language", b"ja,en;q=0.9").expect("benchmark: valid header"),
+    ]
+}
+
+/// 1 シナリオを計測して結果を表示する
+///
+/// `f` は 1 回分の処理を行い、最適化で消されないようにチェックサムを返す。
+fn bench<F>(name: &str, iters: usize, mut f: F)
+where
+    F: FnMut() -> u64,
+{
+    // ウォームアップ (JIT や分岐予測の影響を抑える)
+    for _ in 0..(iters / 10).max(1) {
+        black_box(f());
+    }
+
+    let mut samples = Vec::new();
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..iters {
+            checksum = checksum.wrapping_add(f());
+        }
+        let elapsed = start.elapsed();
+        black_box(checksum);
+        samples.push(elapsed.as_secs_f64() * f64::from(1_000_000_000u32) / iters as f64);
+    }
+
+    samples.sort_by(|a, b| a.partial_cmp(b).expect("benchmark: finite samples"));
+    let min = samples[0];
+    let median = samples[SAMPLES / 2];
+    let max = samples[SAMPLES - 1];
+    println!(
+        "scenario={name} iters={iters} samples_ns_per_op={samples:?} \
+         min_ns_per_op={min:.3} median_ns_per_op={median:.3} max_ns_per_op={max:.3} \
+         min_ops_per_sec={:.0} median_ops_per_sec={:.0}",
+        1e9 / min,
+        1e9 / median,
+    );
+}
+
+fn main() {
+    let headers = request_headers();
+
+    // 静的テーブルのみを使うエンコード
+    let mut static_encoder = Encoder::new();
+    let estimate = shiguredo_http3::qpack::estimate_encoded_size(&headers);
+    let mut static_buf = vec![0u8; estimate];
+    let static_len = static_encoder
+        .encode(&mut static_buf, &headers, 0)
+        .expect("benchmark: static encode must succeed");
+    assert_eq!(
+        static_encoder.last_required_insert_count(),
+        0,
+        "benchmark: static encode must not reference the dynamic table"
+    );
+    bench("static_encode", ITERS_STATIC, || {
+        let headers = black_box(&headers);
+        let len = static_encoder
+            .encode(&mut static_buf, headers, 0)
+            .expect("benchmark: static encode must succeed");
+        len as u64
+    });
+    println!("note=static_encode wire_bytes={static_len} estimate={estimate}");
+
+    // 静的テーブルのみを使うデコード
+    let static_decoder = Decoder::new();
+    bench("static_decode", ITERS_STATIC, || {
+        let decoded = static_decoder
+            .decode(&static_buf[..static_len])
+            .expect("benchmark: static decode must succeed");
+        decoded.len() as u64
+    });
+
+    // ハフマン復号 (user-agent 相当の文字列)
+    let ua = b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+               Chrome/120.0.0.0 Safari/537.36";
+    let ua_encoded_len = huffman::encoded_len(ua);
+    let mut ua_encoded = vec![0u8; ua_encoded_len];
+    let written = huffman::encode(&mut ua_encoded, ua).expect("benchmark: huffman encode");
+    assert_eq!(written, ua_encoded_len);
+    assert_eq!(
+        huffman::decode(&ua_encoded).expect("benchmark: huffman decode"),
+        ua,
+        "benchmark: huffman roundtrip must preserve the user-agent"
+    );
+    bench("huffman_decode_user_agent", ITERS_HUFFMAN, || {
+        let encoded = black_box(&ua_encoded);
+        let decoded = huffman::decode(encoded).expect("benchmark: huffman decode");
+        decoded.len() as u64
+    });
+
+    // 静的テーブル検索 (リクエストヘッダー 8 件分)
+    let search_pairs: Vec<(&[u8], &[u8])> = headers
+        .iter()
+        .map(|header| (header.name(), header.value()))
+        .collect();
+    bench("static_table_find", ITERS_STATIC_SEARCH, || {
+        let pairs = black_box(&search_pairs);
+        let mut hits = 0u64;
+        for (name, value) in pairs {
+            let (exact, name_only) = find_static_entry(name, value);
+            hits += exact.is_some() as u64 + name_only.is_some() as u64;
+        }
+        hits
+    });
+
+    // プレフィックス整数のデコード (2 バイト表現)
+    let integer_data = [0x7f, 0x81, 0x02];
+    let (exact_method, _) = find_static_entry(b":method", b"GET");
+    assert_eq!(
+        exact_method,
+        Some(17),
+        "benchmark: static table lookup must find :method GET at index 17"
+    );
+    bench("integer_decode", ITERS_INTEGER, || {
+        let data = black_box(&integer_data);
+        let (value, consumed) =
+            integer::decode_integer(data, 7).expect("benchmark: integer decode");
+        value + consumed as u64
+    });
+
+    // 動的テーブルを使うエンコード
+    let mut dynamic_encoder = DynamicEncoder::new();
+    dynamic_encoder.set_max_table_capacity(4096);
+    dynamic_encoder
+        .set_table_capacity(4096)
+        .expect("benchmark: table capacity");
+    dynamic_encoder.set_peer_max_blocked_streams(100);
+    dynamic_encoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
+    dynamic_encoder.insert(
+        b"user-agent".to_vec(),
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+          Chrome/120.0.0.0 Safari/537.36"
+            .to_vec(),
+    );
+    dynamic_encoder.insert(b"accept".to_vec(), b"application/json".to_vec());
+    dynamic_encoder.insert(b"accept-encoding".to_vec(), b"gzip, deflate, br".to_vec());
+    let mut dynamic_buf = vec![0u8; estimate];
+    let dynamic_len = dynamic_encoder
+        .encode(&mut dynamic_buf, &headers, 0)
+        .expect("benchmark: dynamic encode must succeed");
+    assert!(
+        dynamic_encoder.last_required_insert_count() > 0,
+        "benchmark: dynamic encode must reference the dynamic table"
+    );
+    bench("dynamic_encode", ITERS_DYNAMIC, || {
+        let headers = black_box(&headers);
+        let len = dynamic_encoder
+            .encode(&mut dynamic_buf, headers, 0)
+            .expect("benchmark: dynamic encode must succeed");
+        len as u64
+    });
+    println!("note=dynamic_encode wire_bytes={dynamic_len}");
+
+    // 動的テーブルを使うデコード
+    let mut dynamic_decoder = DynamicDecoder::new();
+    dynamic_decoder.set_max_table_capacity(4096);
+    dynamic_decoder.set_table_capacity(4096);
+    dynamic_decoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
+    dynamic_decoder.insert(
+        b"user-agent".to_vec(),
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+          Chrome/120.0.0.0 Safari/537.36"
+            .to_vec(),
+    );
+    dynamic_decoder.insert(b"accept".to_vec(), b"application/json".to_vec());
+    dynamic_decoder.insert(b"accept-encoding".to_vec(), b"gzip, deflate, br".to_vec());
+    let initial_decode = dynamic_decoder
+        .decode(&dynamic_buf[..dynamic_len])
+        .expect("benchmark: dynamic decode must succeed");
+    match initial_decode {
+        shiguredo_http3::qpack::DecodeOutput::Decoded(decoded) => {
+            assert_eq!(
+                decoded.len(),
+                headers.len(),
+                "benchmark: dynamic decode must return all headers"
+            );
+        }
+        shiguredo_http3::qpack::DecodeOutput::Blocked => {
+            panic!("benchmark: dynamic decode must not be blocked");
+        }
+    }
+    bench("dynamic_decode", ITERS_DYNAMIC, || {
+        let encoded = black_box(&dynamic_buf[..dynamic_len]);
+        let output = dynamic_decoder
+            .decode(encoded)
+            .expect("benchmark: dynamic decode must succeed");
+        match output {
+            shiguredo_http3::qpack::DecodeOutput::Decoded(decoded) => decoded.len() as u64,
+            shiguredo_http3::qpack::DecodeOutput::Blocked => 0,
+        }
+    });
+}

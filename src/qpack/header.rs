@@ -569,9 +569,14 @@ impl Header {
     }
 
     /// ヘッダー名を取得
+    ///
+    /// 静的テーブルの索引をコンパイル時に構築できるよう `const fn` にしている。
     #[inline]
-    pub fn name(&self) -> &[u8] {
-        &self.name
+    pub const fn name(&self) -> &[u8] {
+        match &self.name {
+            Cow::Borrowed(name) => name,
+            Cow::Owned(name) => name.as_slice(),
+        }
     }
 
     /// ヘッダー値を取得

@@ -226,21 +226,95 @@ pub fn get_static_entry(index: usize) -> Option<&'static Header> {
     STATIC_TABLE.get(index)
 }
 
+/// 名前の辞書順に並べた静的テーブルのインデックス
+///
+/// `find_static_entry` の二分探索に使う。同じ名前のエントリは元のインデックス
+/// 昇順に並ぶため、名前のみ一致の「最初のインデックス」を先頭要素から取得できる。
+static STATIC_TABLE_BY_NAME: [u16; STATIC_TABLE_LEN] = build_static_table_by_name();
+
+/// 静的名前の辞書順比較
+///
+/// 名前が同じ場合は元のインデックス昇順になるよう `a < b` を返す。
+const fn static_name_less(a: u16, b: u16) -> bool {
+    let a_name = STATIC_TABLE[a as usize].name();
+    let b_name = STATIC_TABLE[b as usize].name();
+
+    let mut i = 0;
+    while i < a_name.len() && i < b_name.len() {
+        if a_name[i] != b_name[i] {
+            return a_name[i] < b_name[i];
+        }
+        i += 1;
+    }
+    if a_name.len() != b_name.len() {
+        return a_name.len() < b_name.len();
+    }
+    a < b
+}
+
+/// コンパイル時に `STATIC_TABLE_BY_NAME` を構築する
+///
+/// 要素数が 99 と小さいため、単純な挿入ソートで十分である。
+const fn build_static_table_by_name() -> [u16; STATIC_TABLE_LEN] {
+    let mut indices = [0u16; STATIC_TABLE_LEN];
+    let mut i = 0;
+    while i < STATIC_TABLE_LEN {
+        indices[i] = i as u16;
+        i += 1;
+    }
+
+    i = 1;
+    while i < STATIC_TABLE_LEN {
+        let current = indices[i];
+        let mut j = i;
+        while j > 0 && static_name_less(current, indices[j - 1]) {
+            indices[j] = indices[j - 1];
+            j -= 1;
+        }
+        indices[j] = current;
+        i += 1;
+    }
+    indices
+}
+
 /// 名前と値のペアで静的テーブルを検索する
 ///
 /// 完全一致のインデックスと、名前のみ一致した最初のインデックスを返す。
+/// 完全一致した場合は、従来実装と同じく両方にそのインデックスを返す。
+/// 名前の辞書順インデックスを二分探索し、同じ名前のエントリだけを走査するため、
+/// 比較回数は O(log 99 + 同名エントリ数) である。
 pub fn find_static_entry(name: &[u8], value: &[u8]) -> (Option<usize>, Option<usize>) {
-    let mut name_match = None;
-
-    for (index, entry) in STATIC_TABLE.iter().enumerate() {
-        if entry.name() == name {
-            if entry.value() == value {
-                return (Some(index), Some(index));
-            }
-            if name_match.is_none() {
-                name_match = Some(index);
-            }
+    // 名前が一致するエントリ範囲の先頭 (lower bound) を求める
+    let mut low = 0usize;
+    let mut high = STATIC_TABLE_LEN;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let entry = &STATIC_TABLE[STATIC_TABLE_BY_NAME[mid] as usize];
+        if entry.name() < name {
+            low = mid + 1;
+        } else {
+            high = mid;
         }
+    }
+
+    let mut name_match = None;
+    let mut i = low;
+    while i < STATIC_TABLE_LEN {
+        let index = STATIC_TABLE_BY_NAME[i] as usize;
+        let entry = &STATIC_TABLE[index];
+        if entry.name() != name {
+            break;
+        }
+        if entry.value() == value {
+            // 従来実装と同じく、完全一致の場合は両方にそのインデックスを返す
+            return (Some(index), Some(index));
+        }
+        // 同じ名前のエントリは元のインデックス昇順に並ぶため、最初の一致が
+        // 従来実装と同じ「名前のみ一致の最初のインデックス」になる
+        if name_match.is_none() {
+            name_match = Some(index);
+        }
+        i += 1;
     }
 
     (None, name_match)
@@ -304,5 +378,84 @@ mod tests {
         let (exact, name_only) = find_static_entry(b"x-custom-header", b"value");
         assert_eq!(exact, None);
         assert_eq!(name_only, None);
+    }
+
+    /// 改善前の線形探索 (テスト専用の参照実装)
+    fn find_static_entry_linear_reference(
+        name: &[u8],
+        value: &[u8],
+    ) -> (Option<usize>, Option<usize>) {
+        let mut name_match = None;
+
+        for (index, entry) in STATIC_TABLE.iter().enumerate() {
+            if entry.name() == name {
+                if entry.value() == value {
+                    return (Some(index), Some(index));
+                }
+                if name_match.is_none() {
+                    name_match = Some(index);
+                }
+            }
+        }
+
+        (None, name_match)
+    }
+
+    /// 二分探索による検索が従来の線形探索と常に一致すること
+    ///
+    /// 全エントリの名前と、静的テーブルに現れるすべての値 (および未知の値) の
+    /// 組み合わせを網羅し、完全一致・名前のみ一致・不一致の 3 経路を比較する。
+    #[test]
+    fn test_find_static_entry_matches_linear_reference() {
+        let mut values: Vec<&[u8]> = STATIC_TABLE.iter().map(|entry| entry.value()).collect();
+        values.push(b"");
+        values.push(b"x-unknown-value");
+
+        for entry in STATIC_TABLE.iter() {
+            for value in &values {
+                assert_eq!(
+                    find_static_entry(entry.name(), value),
+                    find_static_entry_linear_reference(entry.name(), value),
+                    "name={:?} value={:?} の検索結果が参照実装と一致すること",
+                    entry.name(),
+                    value
+                );
+            }
+        }
+
+        // 静的テーブルに存在しない名前は、値によらず不一致になること
+        for name in [b"x-custom-header".as_slice(), b":protocol", b""] {
+            for value in &values {
+                assert_eq!(
+                    find_static_entry(name, value),
+                    find_static_entry_linear_reference(name, value),
+                    "name={name:?} value={value:?} の検索結果が参照実装と一致すること"
+                );
+            }
+        }
+    }
+
+    /// 名前インデックスが辞書順に並び、同名は元のインデックス昇順であること
+    #[test]
+    fn test_static_table_name_index_is_sorted() {
+        for i in 1..STATIC_TABLE_LEN {
+            let previous_index = STATIC_TABLE_BY_NAME[i - 1] as usize;
+            let current_index = STATIC_TABLE_BY_NAME[i] as usize;
+            let previous = &STATIC_TABLE[previous_index];
+            let current = &STATIC_TABLE[current_index];
+
+            assert!(
+                previous.name() <= current.name(),
+                "index {i}: {:?} は {:?} より大きくならないこと",
+                previous.name(),
+                current.name()
+            );
+            if previous.name() == current.name() {
+                assert!(
+                    previous_index < current_index,
+                    "同名エントリは元のインデックス昇順を保つこと"
+                );
+            }
+        }
     }
 }

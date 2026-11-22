@@ -1059,6 +1059,19 @@ pub fn encoded_len(data: &[u8]) -> usize {
 /// 成功時はエンコードしたバイト数を返す
 pub fn encode(buf: &mut [u8], data: &[u8]) -> Option<usize> {
     let required = encoded_len(data);
+    encode_with_len(buf, data, required)
+}
+
+/// エンコード後の長さを計算済みのハフマンエンコード
+///
+/// `required` は `encoded_len(data)` と等しくなければならない。呼び出し側で
+/// 長さを先に計算している場合に、同じ計算を繰り返さないために使う。
+pub(crate) fn encode_with_len(buf: &mut [u8], data: &[u8], required: usize) -> Option<usize> {
+    debug_assert_eq!(
+        required,
+        encoded_len(data),
+        "required must equal encoded_len(data)"
+    );
     if buf.len() < required {
         return None;
     }
@@ -1095,7 +1108,116 @@ pub fn encode(buf: &mut [u8], data: &[u8]) -> Option<usize> {
     Some(offset)
 }
 
+/// 先読み復号表のビット数
+///
+/// 符号長 5..30 bit のうち、12 bit 以下の符号を表引きで復号する。
+/// HTTP ヘッダーで現れる ASCII 文字の大半は 5..8 bit の符号を持つため、
+/// この表でほぼすべての文字を 1 回の参照で復号できる。
+const DECODE_TABLE_BITS: usize = 12;
+
+/// 先読み復号表の要素数
+const DECODE_TABLE_LEN: usize = 1 << DECODE_TABLE_BITS;
+
+/// 12 bit 先読み復号表のエントリ
+///
+/// 下位 5 bit に符号長、上位ビットに記号番号を格納する。
+/// 0 は「12 bit 以内に一致する符号がない」ことを示す。符号長は最小 5 bit なので
+/// 0 と衝突しない。EOS (記号 256, 30 bit) は表に入らない。
+const DECODE_TABLE_EMPTY: u16 = 0;
+
+/// 12 bit 先読み復号表をコンパイル時に構築する
+///
+/// `HUFFMAN_TABLE` は RFC 7541 Appendix B の符号語を 32 bit 左詰めで保持する。
+/// 符号長が `DECODE_TABLE_BITS` 以下の各符号について、先頭 12 bit が一致する
+/// すべてのパターンへ (記号, 符号長) を書き込む。RFC 7541 Appendix B の符号表は
+/// prefix-free なので、同じ表の位置を 2 つの符号が奪い合うことはない。
+const fn build_decode_table() -> [u16; DECODE_TABLE_LEN] {
+    let mut table = [DECODE_TABLE_EMPTY; DECODE_TABLE_LEN];
+    let mut symbol = 0;
+    while symbol < HUFFMAN_TABLE.len() {
+        let bits = HUFFMAN_TABLE[symbol].bits as usize;
+        if bits <= DECODE_TABLE_BITS {
+            // 左詰め符号語の先頭 DECODE_TABLE_BITS bit を取り出す
+            let head = (HUFFMAN_TABLE[symbol].code >> (32 - DECODE_TABLE_BITS)) as usize;
+            // 符号長より後ろのビットは任意なので、その部分を全パターン埋める
+            let free_bits = DECODE_TABLE_BITS - bits;
+            let base = head & !((1usize << free_bits) - 1);
+            let mut suffix = 0;
+            while suffix < (1usize << free_bits) {
+                table[base | suffix] = ((symbol as u16) << 5) | bits as u16;
+                suffix += 1;
+            }
+        }
+        symbol += 1;
+    }
+    table
+}
+
+/// 12 bit 先読み復号表 (コンパイル時に構築)
+static DECODE_TABLE: [u16; DECODE_TABLE_LEN] = build_decode_table();
+
+/// 12 bit 先読み表を引き、復号できれば (記号番号, 符号長) を返す
+///
+/// 残りビットが 12 bit 未満の場合は 1 でパディングして表を引く。
+/// パディングによって一致した符号長が残りビット数を超える場合は、その符号は
+/// 復号できない。prefix-free な符号表では、その場合に残りビット数以下の
+/// 別の符号が一致することはない。
+#[inline]
+fn decode_table_symbol(acc: u64, acc_bits: u32) -> Option<(usize, u32)> {
+    let head = if acc_bits >= DECODE_TABLE_BITS as u32 {
+        (acc >> (acc_bits - DECODE_TABLE_BITS as u32)) as usize & (DECODE_TABLE_LEN - 1)
+    } else {
+        let padding = DECODE_TABLE_BITS as u32 - acc_bits;
+        ((acc << padding) | ((1u64 << padding) - 1)) as usize & (DECODE_TABLE_LEN - 1)
+    };
+
+    let entry = DECODE_TABLE[head];
+    if entry == DECODE_TABLE_EMPTY {
+        return None;
+    }
+    let bits = (entry & 0x1f) as u32;
+    if bits > acc_bits {
+        return None;
+    }
+    Some(((entry >> 5) as usize, bits))
+}
+
+/// 13 bit 以上の符号を符号表の線形探索で復号する
+///
+/// 12 bit 先読み表で復号できなかった場合のフォールバック。従来の実装と同じく
+/// 符号表の順に走査し、残りビット数に収まる最初の符号を返す。
+#[inline]
+fn decode_long_symbol(acc: u64, acc_bits: u32) -> Option<(usize, u32)> {
+    // 現在のビットを左詰めで 32 ビットに配置
+    let current = if acc_bits >= 32 {
+        (acc >> (acc_bits - 32)) as u32
+    } else {
+        (acc << (32 - acc_bits)) as u32
+    };
+
+    for (sym_idx, sym) in HUFFMAN_TABLE.iter().enumerate() {
+        if sym.bits as u32 <= acc_bits {
+            // 符号のマスクを作成 (左詰め)
+            let mask = if sym.bits >= 32 {
+                0xffffffff_u32
+            } else {
+                !((1u32 << (32 - sym.bits)) - 1)
+            };
+
+            // 符号が一致するかチェック
+            if (current & mask) == sym.code {
+                return Some((sym_idx, sym.bits as u32));
+            }
+        }
+    }
+    None
+}
+
 /// ハフマンデコード
+///
+/// 12 bit 以内の符号は先読み復号表で O(1) に復号し、13 bit 以上の符号だけ
+/// 従来どおり符号表を線形探索する。復号結果・消費ビット・エラー判定は
+/// ビット列に対する従来の線形探索と同一である。
 pub fn decode(data: &[u8]) -> Result<Vec<u8>, QpackError> {
     let mut result = Vec::new();
     let mut acc: u64 = 0;
@@ -1107,44 +1229,41 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, QpackError> {
 
         // 十分なビットがある間、デコードを続ける
         'decode: while acc_bits >= 5 {
-            // 現在のビットを左詰めで 32 ビットに配置
-            let current = if acc_bits >= 32 {
-                (acc >> (acc_bits - 32)) as u32
-            } else {
-                (acc << (32 - acc_bits)) as u32
-            };
-
-            // 符号テーブルを検索
-            for (sym_idx, sym) in HUFFMAN_TABLE.iter().enumerate() {
-                if sym.bits as u32 <= acc_bits {
-                    // 符号のマスクを作成 (左詰め)
-                    let mask = if sym.bits >= 32 {
-                        0xffffffff_u32
-                    } else {
-                        !((1u32 << (32 - sym.bits)) - 1)
-                    };
-
-                    // 符号が一致するかチェック
-                    if (current & mask) == sym.code {
-                        if sym_idx == 256 {
-                            // EOS シンボルはデコードエラーとして扱う (RFC 7541 Section 5.2)
-                            return Err(QpackError::InvalidHuffman);
-                        }
-                        result.push(sym_idx as u8);
-                        acc_bits -= sym.bits as u32;
-                        // 使用したビットをクリア
-                        if acc_bits > 0 {
-                            acc &= (1u64 << acc_bits) - 1;
-                        } else {
-                            acc = 0;
-                        }
-                        continue 'decode;
-                    }
+            if let Some((sym_idx, bits)) = decode_table_symbol(acc, acc_bits) {
+                result.push(sym_idx as u8);
+                acc_bits -= bits;
+                // 使用したビットをクリア
+                if acc_bits > 0 {
+                    acc &= (1u64 << acc_bits) - 1;
+                } else {
+                    acc = 0;
                 }
+                continue 'decode;
             }
 
-            // マッチしない = まだ符号が完成していない
-            break;
+            // 残りビット数が 12 bit 以下なら、13 bit 以上の符号は収まらない。
+            // 12 bit 以内の符号は表引きで一致しなかったので、ここで打ち切る。
+            if acc_bits <= DECODE_TABLE_BITS as u32 {
+                break;
+            }
+
+            match decode_long_symbol(acc, acc_bits) {
+                Some((sym_idx, bits)) => {
+                    if sym_idx == 256 {
+                        // EOS シンボルはデコードエラーとして扱う (RFC 7541 Section 5.2)
+                        return Err(QpackError::InvalidHuffman);
+                    }
+                    result.push(sym_idx as u8);
+                    acc_bits -= bits;
+                    if acc_bits > 0 {
+                        acc &= (1u64 << acc_bits) - 1;
+                    } else {
+                        acc = 0;
+                    }
+                }
+                // マッチしない = まだ符号が完成していない
+                None => break,
+            }
         }
     }
 
@@ -1179,7 +1298,7 @@ mod tests {
         let len = encode(&mut buf, input).expect("test must succeed");
         assert_eq!(len, encoded_length);
 
-        let decoded = decode(&buf).expect("test must succeed");
+        let decoded = decode(&buf).expect("テスト用の復号が成功すること");
         assert_eq!(decoded, input);
     }
 
@@ -1189,7 +1308,7 @@ mod tests {
         let mut buf = vec![0u8; encoded_len(input)];
 
         encode(&mut buf, input).expect("test must succeed");
-        let decoded = decode(&buf).expect("test must succeed");
+        let decoded = decode(&buf).expect("テスト用の復号が成功すること");
         assert_eq!(decoded, input);
     }
 
@@ -1199,7 +1318,7 @@ mod tests {
         let mut buf = vec![0u8; encoded_len(input)];
 
         encode(&mut buf, input).expect("test must succeed");
-        let decoded = decode(&buf).expect("test must succeed");
+        let decoded = decode(&buf).expect("テスト用の復号が成功すること");
         assert_eq!(decoded, input);
     }
 
@@ -1214,5 +1333,156 @@ mod tests {
         let input = b"test";
         let mut buf = [0u8; 1];
         assert!(encode(&mut buf, input).is_none());
+    }
+
+    /// 改善前の線形探索による復号 (テスト専用の参照実装)
+    ///
+    /// 12 bit 先読み表による復号が、ビット列に対して従来と同じ結果・消費ビット・
+    /// エラー判定になることを比較するために使う。
+    fn decode_linear_reference(data: &[u8]) -> Result<Vec<u8>, QpackError> {
+        let mut result = Vec::new();
+        let mut acc: u64 = 0;
+        let mut acc_bits: u32 = 0;
+
+        for &byte in data {
+            acc = (acc << 8) | (byte as u64);
+            acc_bits += 8;
+
+            'decode: while acc_bits >= 5 {
+                let current = if acc_bits >= 32 {
+                    (acc >> (acc_bits - 32)) as u32
+                } else {
+                    (acc << (32 - acc_bits)) as u32
+                };
+
+                for (sym_idx, sym) in HUFFMAN_TABLE.iter().enumerate() {
+                    if sym.bits as u32 <= acc_bits {
+                        let mask = if sym.bits >= 32 {
+                            0xffffffff_u32
+                        } else {
+                            !((1u32 << (32 - sym.bits)) - 1)
+                        };
+                        if (current & mask) == sym.code {
+                            if sym_idx == 256 {
+                                return Err(QpackError::InvalidHuffman);
+                            }
+                            result.push(sym_idx as u8);
+                            acc_bits -= sym.bits as u32;
+                            if acc_bits > 0 {
+                                acc &= (1u64 << acc_bits) - 1;
+                            } else {
+                                acc = 0;
+                            }
+                            continue 'decode;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        if acc_bits > 0 && acc_bits <= 7 {
+            let mask = (1u64 << acc_bits) - 1;
+            if (acc & mask) == mask {
+                return Ok(result);
+            }
+            return Err(QpackError::InvalidHuffman);
+        }
+
+        if acc_bits > 7 {
+            return Err(QpackError::InvalidHuffman);
+        }
+
+        Ok(result)
+    }
+
+    /// 全 256 バイトを 1 つの文字列にして往復できること
+    ///
+    /// 5..30 bit のすべての符号と、13 bit 以上の符号の線形探索フォールバックを
+    /// 1 回の復号で通過する。
+    #[test]
+    fn test_encode_decode_all_byte_values() {
+        let input: Vec<u8> = (0..=255).collect();
+        let mut buf = vec![0u8; encoded_len(&input)];
+        let len = encode(&mut buf, &input).expect("テスト用のエンコードが成功すること");
+        assert_eq!(
+            len,
+            buf.len(),
+            "エンコード結果の長さがバッファ長と一致すること"
+        );
+
+        let decoded = decode(&buf).expect("テスト用の復号が成功すること");
+        assert_eq!(decoded, input);
+    }
+
+    /// 表引き復号が従来の線形探索復号と常に一致すること
+    ///
+    /// 正しいハフマン符号だけでなく、任意のバイト列 (不正なパディングや
+    /// EOS を含み得る) についても結果とエラー種別が一致することを確認する。
+    #[test]
+    fn test_decode_matches_linear_reference() {
+        // 決定的な擬似乱数 (xorshift64) で任意バイト列を生成する
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for length in 0..=80usize {
+            for _ in 0..8 {
+                let data: Vec<u8> = (0..length).map(|_| (next() & 0xff) as u8).collect();
+                assert_eq!(
+                    decode(&data),
+                    decode_linear_reference(&data),
+                    "表引き復号は参照実装と一致すること: {data:?}"
+                );
+            }
+        }
+
+        // すべて 0 / すべて 1 / 交互ビットの長い不正入力を比較する
+        for length in 0..=16usize {
+            for pattern in [0x00u8, 0xff, 0xaa, 0x55] {
+                let data = vec![pattern; length];
+                assert_eq!(
+                    decode(&data),
+                    decode_linear_reference(&data),
+                    "表引き復号は規則的な入力でも参照実装と一致すること:                      pattern=0x{pattern:02x} length={length}"
+                );
+            }
+        }
+
+        // 正しいエンコード結果と、末尾 1 バイトを切り詰めたデータ
+        let input = b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
+        let encoded_len_value = encoded_len(input);
+        let mut encoded = vec![0u8; encoded_len_value];
+        encode(&mut encoded, input).expect("テスト用のエンコードが成功すること");
+        assert_eq!(
+            decode(&encoded),
+            decode_linear_reference(&encoded),
+            "表引き復号は符号化済みデータでも参照実装と一致すること"
+        );
+        for cut in 0..encoded_len_value {
+            assert_eq!(
+                decode(&encoded[..cut]),
+                decode_linear_reference(&encoded[..cut]),
+                "表引き復号は切り詰めデータでも参照実装と一致すること: cut={cut}"
+            );
+        }
+    }
+
+    /// EOS (記号 256) は復号エラーになること (RFC 7541 Section 5.2)
+    ///
+    /// EOS は 30 bit のすべて 1 なので、フォールバックの線形探索で検出する。
+    #[test]
+    fn test_decode_rejects_eos() {
+        // 30 bit の EOS を 4 バイト (32 bit) に収め、末尾 2 bit を 1 で埋める
+        let data = [0xff, 0xff, 0xff, 0xff];
+        assert_eq!(
+            decode(&data),
+            Err(QpackError::InvalidHuffman),
+            "EOS は復号エラーになること"
+        );
     }
 }
