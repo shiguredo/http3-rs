@@ -400,3 +400,35 @@ fn test_never_indexed_header_is_propagated_and_not_indexed_on_reencode()
 
     Ok(())
 }
+
+/// QPACK の実装上限を公開 API から設定・取得できること
+#[test]
+fn test_qpack_limits_setters_on_connections() {
+    let mut client = ClientConnection::with_default_settings();
+    client.set_max_qpack_encoded_field_section_size(1024);
+    assert_eq!(
+        client.max_qpack_encoded_field_section_size(),
+        1024,
+        "クライアントの encoded field section 長の上限が設定されること"
+    );
+    client.set_max_qpack_string_length(512);
+    assert_eq!(
+        client.max_qpack_string_length(),
+        512,
+        "クライアントの文字列長の上限が設定されること"
+    );
+
+    let mut server = ServerConnection::with_default_settings();
+    server.set_max_qpack_encoded_field_section_size(2048);
+    assert_eq!(
+        server.max_qpack_encoded_field_section_size(),
+        2048,
+        "サーバーの encoded field section 長の上限が設定されること"
+    );
+    server.set_max_qpack_string_length(256);
+    assert_eq!(
+        server.max_qpack_string_length(),
+        256,
+        "サーバーの文字列長の上限が設定されること"
+    );
+}

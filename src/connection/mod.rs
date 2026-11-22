@@ -375,6 +375,11 @@ impl Connection {
         encoder_stream_recv.set_max_table_capacity(max_table_capacity);
         let mut qpack_dynamic_decoder = DynamicDecoder::new();
         qpack_dynamic_decoder.set_max_table_capacity(max_table_capacity);
+        // QPACK の実装上限をデコーダーに反映する (RFC 9204 Section 7.4)。
+        // SETTINGS ではなくローカルの `Limits` で管理する値である。
+        qpack_dynamic_decoder
+            .set_max_encoded_field_section_size(limits.max_qpack_encoded_field_section_size);
+        qpack_dynamic_decoder.set_max_string_length(limits.max_qpack_string_length);
         // ローカル設定の max_field_section_size をデコーダーに反映 (RFC 9114 Section 4.2.2)
         if let Some(max_size) = local_settings.max_field_section_size {
             qpack_dynamic_decoder.set_max_field_section_size(max_size.get());
@@ -560,6 +565,46 @@ impl Connection {
         for stream in self.streams.values_mut() {
             stream.set_max_received_body_size(size);
         }
+    }
+
+    /// QPACK の encoded field section 長の実装上限を設定する
+    ///
+    /// HEADERS / Trailers のペイロードは、フレームデコーダーが `Vec` へ
+    /// コピーする前にこの上限と比較される。超えた場合は
+    /// `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
+    /// (RFC 9204 Section 7.4)。
+    ///
+    /// 既に作成済みのリクエストストリームにも即座に反映する。
+    /// 既定値は [`crate::limits::DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    pub fn set_max_qpack_encoded_field_section_size(&mut self, size: usize) {
+        self.limits.max_qpack_encoded_field_section_size = size;
+        self.qpack_dynamic_decoder
+            .set_max_encoded_field_section_size(size);
+        for stream in self.streams.values_mut() {
+            stream.set_max_qpack_encoded_field_section_size(size);
+        }
+    }
+
+    /// QPACK の encoded field section 長の実装上限を取得する
+    pub fn max_qpack_encoded_field_section_size(&self) -> usize {
+        self.limits.max_qpack_encoded_field_section_size
+    }
+
+    /// QPACK の文字列長の実装上限を設定する
+    ///
+    /// 宣言された文字列長と Huffman 復号後の出力長の上界が上限を超える
+    /// フィールドセクションは `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
+    /// (RFC 9204 Section 7.4)。
+    ///
+    /// 既定値は [`crate::limits::DEFAULT_MAX_QPACK_STRING_LENGTH`]。
+    pub fn set_max_qpack_string_length(&mut self, size: usize) {
+        self.limits.max_qpack_string_length = size;
+        self.qpack_dynamic_decoder.set_max_string_length(size);
+    }
+
+    /// QPACK の文字列長の実装上限を取得する
+    pub fn max_qpack_string_length(&self) -> usize {
+        self.limits.max_qpack_string_length
     }
 
     /// 制御ストリーム・QPACK encoder/decoder ストリームを一括で初期化する
@@ -1596,9 +1641,11 @@ impl Connection {
         // ストリームを取得または作成
         let role = self.role;
         let max_received_body_size = self.limits.max_received_body_size;
+        let max_qpack_encoded_field_section_size = self.limits.max_qpack_encoded_field_section_size;
         self.streams.entry(stream_id).or_insert_with(|| {
             let mut stream = RequestStream::new(stream_id, role);
             stream.set_max_received_body_size(max_received_body_size);
+            stream.set_max_qpack_encoded_field_section_size(max_qpack_encoded_field_section_size);
             stream
         });
 
@@ -2187,6 +2234,9 @@ impl Connection {
 
         let mut stream = RequestStream::new(stream_id, self.role);
         stream.set_max_received_body_size(self.limits.max_received_body_size);
+        stream.set_max_qpack_encoded_field_section_size(
+            self.limits.max_qpack_encoded_field_section_size,
+        );
         // WebTransport CONNECT の場合は WT CONNECT フラグを設定する
         // (DATA を recv_body に累積しない。Capsule データは handle_wt_data_frame が処理する)
         let is_wt_connect = is_webtransport_connect(headers);
@@ -8604,8 +8654,12 @@ mod tests {
     fn test_qpack_encoded_field_section_size_limit_is_connection_error() {
         let mut conn = Connection::server(Settings::default());
         // テスト用に小さい上限へ変更する (既定値は 16 MiB)。
-        conn.qpack_dynamic_decoder
-            .set_max_encoded_field_section_size(4);
+        conn.set_max_qpack_encoded_field_section_size(4);
+        assert_eq!(
+            conn.max_qpack_encoded_field_section_size(),
+            4,
+            "設定した上限が取得できること"
+        );
 
         // HEADERS フレーム (型 0x01、長さ 5、QPACK ペイロード 5 バイト)。
         // ペイロードは上限 4 を超えるため、フィールドセクションとして
@@ -8631,6 +8685,119 @@ mod tests {
                 Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
             ),
             "接続エラー後の受信は同じ接続エラーで拒否されること: {err:?}"
+        );
+    }
+
+    /// QPACK の encoded field section 長の上限直下は受理し、超過は
+    /// `QPACK_DECOMPRESSION_FAILED` で拒否すること。上限の変更が既存の
+    /// リクエストストリームにも反映されること。
+    #[test]
+    fn test_qpack_encoded_field_section_size_limit_boundary() {
+        // 検証を通る最小のリクエストヘッダーを QPACK でエンコードする
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        let mut encoded = vec![0u8; 256];
+        let encoded_len = encoder
+            .encode(&mut encoded, &headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert!(
+            encoded_len <= 63,
+            "テスト用フィールドセクション長は 1 バイトの QUIC varint に収まること"
+        );
+        encoded.truncate(encoded_len);
+        // フレームヘッダーは type (1 バイト) + length (1 バイト) の 2 バイトになる。
+        let mut frame = vec![
+            0x01,
+            u8::try_from(encoded_len).expect("テスト用フィールドセクション長は u8 に収まること"),
+        ];
+        frame.extend_from_slice(&encoded);
+
+        // 上限ちょうどの HEADERS は受理され、ヘッダーイベントが発行されること
+        let mut conn = Connection::server(Settings::default());
+        conn.set_max_qpack_encoded_field_section_size(encoded_len);
+        conn.feed_stream(0, &frame, false)
+            .expect("上限ちょうどの HEADERS は受理されること");
+        let events = conn
+            .drain_events()
+            .expect("テスト用イベントの取得に成功すること");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Header { .. })),
+            "HEADERS がデコードされてヘッダーイベントが発行されること: {events:?}"
+        );
+
+        // 上限を 1 バイト下げると同じ HEADERS は拒否されること
+        let mut conn = Connection::server(Settings::default());
+        conn.set_max_qpack_encoded_field_section_size(encoded_len - 1);
+        let err = conn
+            .feed_stream(0, &frame, false)
+            .expect_err("上限を 1 バイト超える HEADERS は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+        );
+
+        // 既に作成済みのストリームにも上限の変更が反映されること
+        let mut conn = Connection::server(Settings::default());
+        conn.feed_stream(4, &frame[..2], false)
+            .expect("フレームヘッダーだけの受信に成功すること");
+        conn.set_max_qpack_encoded_field_section_size(2);
+        let err = conn
+            .feed_stream(4, &frame[2..], false)
+            .expect_err("作成後に上限を下げたストリームの HEADERS は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "既存ストリームにも上限が反映されること: {err:?}"
+        );
+    }
+
+    /// QPACK の文字列長の上限を超えるフィールドは
+    /// `QPACK_DECOMPRESSION_FAILED` で拒否されること。
+    #[test]
+    fn test_qpack_string_length_limit_is_connection_error() {
+        let mut conn = Connection::server(Settings::default());
+        conn.set_max_qpack_string_length(8);
+        assert_eq!(
+            conn.max_qpack_string_length(),
+            8,
+            "設定した文字列長の上限が取得できること"
+        );
+
+        // QPACK ペイロード:
+        // Required Insert Count = 0, Delta Base = 0,
+        // Literal Field Line with Literal Name (N=0, H=0, 名前長 6) "x-test",
+        // 値長 9, 値 "123456789"。
+        let mut payload = vec![0x00, 0x00, 0x26];
+        payload.extend_from_slice(b"x-test");
+        payload.push(9);
+        payload.extend_from_slice(b"123456789");
+        let payload_len =
+            u8::try_from(payload.len()).expect("テスト用ペイロード長は u8 に収まること");
+        let mut frame = vec![0x01, payload_len];
+        frame.extend_from_slice(&payload);
+
+        let err = conn
+            .feed_stream(0, &frame, false)
+            .expect_err("文字列長の上限を超える HEADERS は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "文字列長の上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
         );
     }
 

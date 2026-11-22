@@ -1,6 +1,7 @@
 //! HTTP/3 フレームデコーダー
 
 use crate::error::FrameDecodeError;
+use crate::qpack::DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE;
 use crate::settings::Setting;
 use crate::varint::{self, VarInt};
 
@@ -118,8 +119,29 @@ pub fn decode_frame_header(buf: &[u8]) -> Result<FrameHeader, FrameDecodeError> 
 
 /// フレームをデコードする
 ///
-/// 成功時は `(Frame, 消費バイト数)` を返す
+/// 成功時は `(Frame, 消費バイト数)` を返す。
+/// HEADERS フレームの QPACK ペイロード長には
+/// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`] を上限として適用する。
+/// 上限を個別に設定する場合は [`decode_frame_with_limit`] を使う。
 pub fn decode_frame(buf: &[u8]) -> Result<(Frame, usize), FrameDecodeError> {
+    decode_frame_with_limit(buf, DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE)
+}
+
+/// フレームをデコードする (QPACK の encoded field section 長の上限指定つき)
+///
+/// 成功時は `(Frame, 消費バイト数)` を返す。
+///
+/// HEADERS フレーム (トレーラーを含む) のペイロードは QPACK の encoded field
+/// section である。`Vec` へコピーする前、QPACK の復号を始める前に
+/// `max_encoded_field_section_size` と比較し、超えている場合は
+/// [`FrameDecodeError::EncodedFieldSectionTooLarge`] を返す
+/// (RFC 9204 Section 7.4)。接続層はこれを `QPACK_DECOMPRESSION_FAILED`
+/// として扱う。ペイロード長の確保は上限内に収まるため、上限超過の入力で
+/// 大きなメモリを確保しない。
+pub fn decode_frame_with_limit(
+    buf: &[u8],
+    max_encoded_field_section_size: usize,
+) -> Result<(Frame, usize), FrameDecodeError> {
     let header = decode_frame_header(buf)?;
 
     // 32bit プラットフォームで payload_len が usize を超える場合は InvalidLength
@@ -130,6 +152,15 @@ pub fn decode_frame(buf: &[u8]) -> Result<(Frame, usize), FrameDecodeError> {
 
     let payload = &buf[header.header_len()..total_len];
     let frame_type_u64 = header.frame_type().get();
+
+    // HEADERS のペイロードは QPACK の encoded field section である。
+    // `Vec` へコピーする前に実装上限を検査し、上限超過の入力で無駄な
+    // メモリを確保しない (RFC 9204 Section 7.4)。
+    // トレーラーも HEADERS フレームで運ばれるため同じ検査で覆われる。
+    if frame_type_u64 == FrameType::Headers as u64 && payload.len() > max_encoded_field_section_size
+    {
+        return Err(FrameDecodeError::EncodedFieldSectionTooLarge);
+    }
 
     let frame = match FrameType::from_type(frame_type_u64) {
         Some(FrameType::Data) => Frame::Data(DataPayload::new(payload.to_vec())),
@@ -455,6 +486,38 @@ mod tests {
         // BufferTooShort ではなく InvalidLength を返し、SETTINGS / MAX_PUSH_ID と一貫させる。
         let buf = [0x07, 0x00];
         assert_eq!(decode_frame(&buf), Err(FrameDecodeError::InvalidLength));
+    }
+
+    #[test]
+    fn test_decode_frame_with_limit_rejects_headers_before_copy() {
+        // HEADERS フレーム (type=0x01) のペイロードは QPACK の encoded field
+        // section である。Vec へコピーする前に実装上限を検査すること
+        // (RFC 9204 Section 7.4)。
+        let at_limit = [0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
+        let (frame, consumed) =
+            decode_frame_with_limit(&at_limit, 4).expect("上限ちょうどの HEADERS は復号できること");
+        assert!(matches!(frame, Frame::Headers(_)));
+        assert_eq!(consumed, at_limit.len());
+
+        let above_limit = [0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            decode_frame_with_limit(&above_limit, 4),
+            Err(FrameDecodeError::EncodedFieldSectionTooLarge),
+            "上限を 1 バイト超える HEADERS はペイロードのコピー前に拒否されること"
+        );
+
+        // HEADERS 以外のフレームには QPACK の実装上限を適用しない
+        let data_above_limit = [0x00, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
+        assert!(
+            decode_frame_with_limit(&data_above_limit, 4).is_ok(),
+            "DATA フレームは QPACK の実装上限の対象外であること"
+        );
+
+        // 既定の decode_frame は実装上の既定上限 (16 MiB) を適用する
+        assert!(
+            decode_frame(&at_limit).is_ok(),
+            "既定の上限内の HEADERS は復号できること"
+        );
     }
 
     #[test]

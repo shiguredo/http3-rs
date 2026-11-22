@@ -244,6 +244,12 @@ pub enum FrameDecodeError {
     Http2Frame(VarInt),
     /// サーバープッシュはサポートしない (CANCEL_PUSH, PUSH_PROMISE, MAX_PUSH_ID)
     ServerPushNotSupported(VarInt),
+    /// HEADERS フレームのペイロードが QPACK の encoded field section 長の
+    /// 実装上限を超えている
+    ///
+    /// RFC 9204 Section 7.4: ペイロードを `Vec` へコピーする前、QPACK の復号を
+    /// 始める前に検出する。接続層は `QPACK_DECOMPRESSION_FAILED` として扱う。
+    EncodedFieldSectionTooLarge,
 }
 
 impl fmt::Display for FrameDecodeError {
@@ -255,6 +261,9 @@ impl fmt::Display for FrameDecodeError {
             Self::Http2Frame(t) => write!(f, "http/2 frame not allowed: {:#x}", t.get()),
             Self::ServerPushNotSupported(t) => {
                 write!(f, "server push not supported: {:#x}", t.get())
+            }
+            Self::EncodedFieldSectionTooLarge => {
+                write!(f, "encoded field section exceeds implementation limit")
             }
         }
     }

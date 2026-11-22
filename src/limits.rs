@@ -2,6 +2,8 @@
 //!
 //! ヘッダーサイズ、QPACK 関連の制限値を管理。
 
+use crate::qpack::{DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_STRING_LENGTH};
+
 /// デフォルトの最大ヘッダーリストサイズ (バイト)
 pub const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 
@@ -34,6 +36,20 @@ pub struct Limits {
     /// ボディの上限。WebTransport CONNECT ストリームの DATA は Capsule データ
     /// であり、この上限の対象外である。
     pub max_received_body_size: u64,
+    /// QPACK の encoded field section 長の実装上限 (バイト)
+    ///
+    /// SETTINGS で通知する値ではなく、受信側が復号前に適用するローカルな
+    /// 実装上限 (RFC 9204 Section 7.4)。HEADERS / Trailers フレームの
+    /// ペイロードは、フレームデコーダーが `Vec` へコピーする前にこの上限を
+    /// 検査する。既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    pub max_qpack_encoded_field_section_size: usize,
+    /// QPACK の文字列長の実装上限 (バイト)
+    ///
+    /// SETTINGS で通知する値ではなく、受信側が復号・確保の前に適用する
+    /// ローカルな実装上限 (RFC 9204 Section 7.4)。宣言された文字列長と
+    /// Huffman 復号後の出力長の上界を検査する。既定値は
+    /// [`DEFAULT_MAX_QPACK_STRING_LENGTH`]。
+    pub max_qpack_string_length: usize,
 }
 
 impl Default for Limits {
@@ -43,6 +59,8 @@ impl Default for Limits {
             qpack_max_table_capacity: DEFAULT_QPACK_MAX_TABLE_CAPACITY,
             qpack_blocked_streams: DEFAULT_QPACK_BLOCKED_STREAMS,
             max_received_body_size: DEFAULT_MAX_RECEIVED_BODY_SIZE,
+            max_qpack_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+            max_qpack_string_length: DEFAULT_MAX_QPACK_STRING_LENGTH,
         }
     }
 }
@@ -76,6 +94,18 @@ impl Limits {
         self.max_received_body_size = size;
         self
     }
+
+    /// QPACK の encoded field section 長の実装上限を設定
+    pub fn max_qpack_encoded_field_section_size(mut self, size: usize) -> Self {
+        self.max_qpack_encoded_field_section_size = size;
+        self
+    }
+
+    /// QPACK の文字列長の実装上限を設定
+    pub fn max_qpack_string_length(mut self, size: usize) -> Self {
+        self.max_qpack_string_length = size;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +128,14 @@ mod tests {
             limits.max_received_body_size,
             DEFAULT_MAX_RECEIVED_BODY_SIZE
         );
+        assert_eq!(
+            limits.max_qpack_encoded_field_section_size,
+            DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE
+        );
+        assert_eq!(
+            limits.max_qpack_string_length,
+            DEFAULT_MAX_QPACK_STRING_LENGTH
+        );
     }
 
     #[test]
@@ -106,11 +144,15 @@ mod tests {
             .max_field_section_size(32 * 1024)
             .qpack_max_table_capacity(4096)
             .qpack_blocked_streams(100)
-            .max_received_body_size(1024);
+            .max_received_body_size(1024)
+            .max_qpack_encoded_field_section_size(8 * 1024)
+            .max_qpack_string_length(4096);
 
         assert_eq!(limits.max_field_section_size, 32 * 1024);
         assert_eq!(limits.qpack_max_table_capacity, 4096);
         assert_eq!(limits.qpack_blocked_streams, 100);
         assert_eq!(limits.max_received_body_size, 1024);
+        assert_eq!(limits.max_qpack_encoded_field_section_size, 8 * 1024);
+        assert_eq!(limits.max_qpack_string_length, 4096);
     }
 }

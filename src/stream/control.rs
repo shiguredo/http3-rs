@@ -264,6 +264,12 @@ impl ControlStreamRecv {
                         crate::error::FrameDecodeError::InvalidLength => {
                             Error::ConnectionError(ErrorCode::FrameError)
                         }
+                        // QPACK の実装上限超過は復号失敗として扱う
+                        // (RFC 9204 Section 7.4)。制御ストリームの HEADERS は
+                        // そもそも不正だが、コピー前の上限検査を共通化している。
+                        crate::error::FrameDecodeError::EncodedFieldSectionTooLarge => {
+                            Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+                        }
                         other => Error::FrameDecode(other),
                     })?;
                     self.recv_buf.consume(consumed);

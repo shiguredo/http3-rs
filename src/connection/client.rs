@@ -60,6 +60,28 @@ impl ClientConnection {
         self.inner.set_max_received_body_size(size);
     }
 
+    /// QPACK の encoded field section 長の実装上限を設定する
+    ///
+    /// 既に作成済みのリクエストストリームにも即座に反映する。
+    pub fn set_max_qpack_encoded_field_section_size(&mut self, size: usize) {
+        self.inner.set_max_qpack_encoded_field_section_size(size);
+    }
+
+    /// QPACK の encoded field section 長の実装上限を取得する
+    pub fn max_qpack_encoded_field_section_size(&self) -> usize {
+        self.inner.max_qpack_encoded_field_section_size()
+    }
+
+    /// QPACK の文字列長の実装上限を設定する
+    pub fn set_max_qpack_string_length(&mut self, size: usize) {
+        self.inner.set_max_qpack_string_length(size);
+    }
+
+    /// QPACK の文字列長の実装上限を取得する
+    pub fn max_qpack_string_length(&self) -> usize {
+        self.inner.max_qpack_string_length()
+    }
+
     /// イベントを取得
     pub fn poll_event(&mut self) -> Result<Option<Event>, Error> {
         self.inner.poll_event()

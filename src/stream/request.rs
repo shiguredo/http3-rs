@@ -6,8 +6,10 @@ use crate::connection::Role;
 use crate::error::{Error, ErrorCode};
 use crate::frame::{self, DataPayload, Frame, HeadersPayload};
 use crate::limits::DEFAULT_MAX_RECEIVED_BODY_SIZE;
-use crate::qpack::DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES;
 use crate::qpack::Header;
+use crate::qpack::{
+    DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
+};
 use crate::webtransport::stream::is_wt_stream_frame_type;
 
 use super::{RecvBuffer, SendBuffer, StreamKind, StreamState};
@@ -99,6 +101,13 @@ pub struct RequestStream {
     /// (RFC 9204 Section 7.4)。既定値は
     /// [`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`]。
     max_qpack_blocked_bytes: usize,
+    /// HEADERS / Trailers の QPACK ペイロード長の上限 (バイト)
+    ///
+    /// フレームデコーダーがペイロードを `Vec` へコピーする前に検査する。
+    /// 上限を超えた場合は `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
+    /// (RFC 9204 Section 7.4)。既定値は
+    /// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    max_qpack_encoded_field_section_size: usize,
     /// WebTransport CONNECT ストリームかどうか
     ///
     /// WT CONNECT ストリームの DATA は Capsule データであり、`recv_body` に
@@ -141,6 +150,7 @@ impl RequestStream {
             qpack_ricnt: 0,
             qpack_blocked_header: None,
             max_qpack_blocked_bytes: DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
+            max_qpack_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
             is_wt_connect: false,
             role,
             first_frame_processed: false,
@@ -394,16 +404,27 @@ impl RequestStream {
             }
 
             // フレームをデコード
-            let (frame, consumed) = frame::decode_frame(data).map_err(|e| match e {
-                // サーバープッシュ関連フレームは接続エラー
-                // PUSH_PROMISE は本来 request stream で受信可能だが、
-                // サーバープッシュ非対応のため H3_FRAME_UNEXPECTED で拒否する
-                // (詳細は frame/decoder.rs のコメントを参照)
-                crate::error::FrameDecodeError::ServerPushNotSupported(_) => {
-                    Error::ConnectionError(ErrorCode::FrameUnexpected)
-                }
-                other => Error::FrameDecode(other),
-            })?;
+            //
+            // HEADERS / Trailers のペイロードは QPACK の encoded field section
+            // であり、`Vec` へコピーする前に実装上限を検査する
+            // (RFC 9204 Section 7.4)。
+            let (frame, consumed) =
+                frame::decode_frame_with_limit(data, self.max_qpack_encoded_field_section_size)
+                    .map_err(|e| match e {
+                        // サーバープッシュ関連フレームは接続エラー
+                        // PUSH_PROMISE は本来 request stream で受信可能だが、
+                        // サーバープッシュ非対応のため H3_FRAME_UNEXPECTED で拒否する
+                        // (詳細は frame/decoder.rs のコメントを参照)
+                        crate::error::FrameDecodeError::ServerPushNotSupported(_) => {
+                            Error::ConnectionError(ErrorCode::FrameUnexpected)
+                        }
+                        // QPACK の実装上限超過は復号失敗として接続を閉じる
+                        // (RFC 9204 Section 7.4)。
+                        crate::error::FrameDecodeError::EncodedFieldSectionTooLarge => {
+                            Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+                        }
+                        other => Error::FrameDecode(other),
+                    })?;
             self.recv_buf.consume(consumed);
 
             // 最初のフレーム消費時に先頭フレーム処理済みフラグを立てる
@@ -637,6 +658,16 @@ impl RequestStream {
     /// この上限を超えたストリームを接続エラーにする。
     pub fn set_max_qpack_blocked_bytes(&mut self, size: usize) {
         self.max_qpack_blocked_bytes = size;
+    }
+
+    /// HEADERS / Trailers の QPACK ペイロード長の上限 (バイト) を設定する
+    ///
+    /// 既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。`Connection` が
+    /// 自身の `Limits` から設定する。上限を超えるフレームはペイロードを
+    /// `Vec` へコピーする前に `QPACK_DECOMPRESSION_FAILED` で拒否する
+    /// (RFC 9204 Section 7.4)。
+    pub(crate) fn set_max_qpack_encoded_field_section_size(&mut self, size: usize) {
+        self.max_qpack_encoded_field_section_size = size;
     }
 
     /// QPACK ブロック状態を設定する
@@ -889,6 +920,38 @@ mod tests {
         } else {
             panic!("expected Headers");
         }
+    }
+
+    #[test]
+    fn test_request_stream_qpack_encoded_field_section_size_limit() {
+        // HEADERS のペイロードが上限を超える場合は、フレームデコーダーが
+        // ペイロードを Vec へコピーする前に QPACK_DECOMPRESSION_FAILED で
+        // 拒否すること (RFC 9204 Section 7.4)。
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream.set_max_qpack_encoded_field_section_size(3);
+        stream.receive(&[0x01, 0x04, 0x00, 0x00, 0x00, 0x00], false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+            ),
+            "上限超過の HEADERS は QPACK_DECOMPRESSION_FAILED になること: {result:?}"
+        );
+
+        // 上限ちょうどの HEADERS は受理され、エンコード済みヘッダーとして
+        // 返ること。
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream.set_max_qpack_encoded_field_section_size(3);
+        stream.receive(&[0x01, 0x03, 0x00, 0x00, 0xd1], false);
+        let result = stream
+            .process_raw()
+            .expect("テスト用フレームの処理に成功すること")
+            .expect("HEADERS として返ること");
+        assert!(
+            matches!(result, RawReceivedData::Headers(_)),
+            "上限ちょうどの HEADERS は受理されること"
+        );
     }
 
     #[test]
