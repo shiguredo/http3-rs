@@ -13,7 +13,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use shiguredo_http3::qpack::{
-    Decoder, DynamicDecoder, DynamicEncoder, Encoder, Header, find_static_entry, huffman, integer,
+    Decoder, DynamicDecoder, DynamicEncoder, Encoder, EncoderStream, Header, find_static_entry,
+    huffman, integer,
 };
 
 /// 計測するサンプル数
@@ -43,6 +44,28 @@ fn request_headers() -> Vec<Header> {
         Header::new(b"accept-encoding", b"gzip, deflate, br").expect("benchmark: valid header"),
         Header::new(b"accept-language", b"ja,en;q=0.9").expect("benchmark: valid header"),
     ]
+}
+
+/// 動的テーブルへ挿入し、対応するエンコーダーストリーム命令を送信バッファへ積む
+///
+/// `DynamicEncoder::insert` はテーブルを更新するだけであり、戻り値の命令を
+/// エンコーダーストリームへ送らないとデコーダーのテーブルと同期しない
+/// (RFC 9204 Section 4.3)。この関数はその一連の操作をまとめる。
+fn insert_dynamic_entry(
+    encoder: &mut DynamicEncoder,
+    stream: &mut EncoderStream,
+    name: &[u8],
+    value: &[u8],
+) {
+    let instruction = encoder
+        .insert(name.to_vec(), value.to_vec())
+        .expect("benchmark: dynamic table insert");
+    stream
+        .encode_instruction(&instruction)
+        .expect("benchmark: encoder instruction encoding");
+    // ベンチマークでは送信しないため、積んだ命令は都度破棄する
+    let pending = stream.get_data().len();
+    stream.consume_data(pending);
 }
 
 /// 1 シナリオを計測して結果を表示する
@@ -170,15 +193,33 @@ fn main() {
         .set_table_capacity(4096)
         .expect("benchmark: table capacity");
     dynamic_encoder.set_peer_max_blocked_streams(100);
-    dynamic_encoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
-    dynamic_encoder.insert(
-        b"user-agent".to_vec(),
-        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
-          Chrome/120.0.0.0 Safari/537.36"
-            .to_vec(),
+    let mut encoder_stream = EncoderStream::new();
+    encoder_stream.set_max_table_capacity(4096);
+    insert_dynamic_entry(
+        &mut dynamic_encoder,
+        &mut encoder_stream,
+        b":authority",
+        b"www.example.com",
     );
-    dynamic_encoder.insert(b"accept".to_vec(), b"application/json".to_vec());
-    dynamic_encoder.insert(b"accept-encoding".to_vec(), b"gzip, deflate, br".to_vec());
+    insert_dynamic_entry(
+        &mut dynamic_encoder,
+        &mut encoder_stream,
+        b"user-agent",
+        b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+          Chrome/120.0.0.0 Safari/537.36",
+    );
+    insert_dynamic_entry(
+        &mut dynamic_encoder,
+        &mut encoder_stream,
+        b"accept",
+        b"application/json",
+    );
+    insert_dynamic_entry(
+        &mut dynamic_encoder,
+        &mut encoder_stream,
+        b"accept-encoding",
+        b"gzip, deflate, br",
+    );
     let mut dynamic_buf = vec![0u8; estimate];
     let dynamic_len = dynamic_encoder
         .encode(&mut dynamic_buf, &headers, 0)
@@ -199,7 +240,9 @@ fn main() {
     // 動的テーブルを使うデコード
     let mut dynamic_decoder = DynamicDecoder::new();
     dynamic_decoder.set_max_table_capacity(4096);
-    dynamic_decoder.set_table_capacity(4096);
+    dynamic_decoder
+        .set_table_capacity(4096)
+        .expect("benchmark: table capacity");
     dynamic_decoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
     dynamic_decoder.insert(
         b"user-agent".to_vec(),

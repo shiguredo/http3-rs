@@ -1197,8 +1197,8 @@ impl Connection {
     /// 意図しない呼び出し元がイベントを消費するリスクがあるため。
     fn process_encoder_stream(&mut self) -> Result<(), Error> {
         while let Some(_instruction) = self
-            .encoder_stream_recv
-            .process(self.qpack_dynamic_decoder.table_mut())
+            .qpack_dynamic_decoder
+            .process_encoder_instruction(&mut self.encoder_stream_recv)
             .map_err(|_| Error::ConnectionError(ErrorCode::QpackEncoderStreamError))?
         {
             // 動的テーブルが更新された
@@ -8459,7 +8459,9 @@ mod tests {
     fn test_connection_debug_redacts_qpack_dynamic_table_values() {
         let mut conn = Connection::server(Settings::default());
         conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
-        conn.qpack_dynamic_decoder.set_table_capacity(1024);
+        conn.qpack_dynamic_decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
         let secret = b"Bearer super-secret";
         conn.qpack_dynamic_decoder
             .insert(b"authorization".to_vec(), secret.to_vec())

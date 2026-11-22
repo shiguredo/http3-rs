@@ -418,7 +418,9 @@ fn qpack_dynamic_state_debug_redacts_header_values() {
     encoder
         .set_table_capacity(1024)
         .expect("テスト用容量の設定に成功すること");
-    encoder.insert(b"cookie".to_vec(), b"session=secret-token".to_vec());
+    encoder
+        .insert(b"cookie".to_vec(), b"session=secret-token".to_vec())
+        .expect("テスト用エントリの挿入に成功すること");
     let debug = format!("{encoder:?}");
     assert!(
         debug.contains("cookie"),
@@ -428,7 +430,9 @@ fn qpack_dynamic_state_debug_redacts_header_values() {
 
     let mut decoder = DynamicDecoder::new();
     decoder.set_max_table_capacity(4096);
-    decoder.set_table_capacity(1024);
+    decoder
+        .set_table_capacity(1024)
+        .expect("テスト用容量の設定に成功すること");
     decoder.insert(b"set-cookie".to_vec(), b"id=secret-token".to_vec());
     let debug = format!("{decoder:?}");
     assert!(
@@ -511,4 +515,179 @@ fn encoder_stream_receiver_debug_redacts_buffered_header_values() {
         !debug.contains("authorization"),
         "受信バッファの生データは表示しないこと: {debug}"
     );
+}
+
+// -------------------------------------------------------------------------
+// 動的テーブル API の型安全化
+// -------------------------------------------------------------------------
+
+#[test]
+fn dynamic_encoder_insert_returns_instruction_and_syncs_decoder() {
+    // 挿入とエンコーダー命令の生成が 1 つの API で行われ、その命令を
+    // エンコーダーストリーム経由で適用するとデコーダーの動的テーブルが
+    // 同期すること (RFC 9204 Section 4.3)。
+    let mut encoder = DynamicEncoder::new().use_huffman(false);
+    encoder.set_max_table_capacity(4096);
+    encoder
+        .set_table_capacity(4096)
+        .expect("テスト用容量の設定に成功すること");
+    encoder.set_peer_max_blocked_streams(100);
+
+    // 静的名前を持つヘッダーは名前参照の挿入命令になる
+    let static_name_instruction = encoder
+        .insert(b":authority".to_vec(), b"www.example.com".to_vec())
+        .expect("テスト用エントリの挿入に成功すること");
+    assert!(
+        matches!(
+            static_name_instruction,
+            EncoderInstruction::InsertWithNameReference {
+                is_static: true,
+                ..
+            }
+        ),
+        "静的名前を持つエントリは名前参照の挿入命令になること: {static_name_instruction:?}"
+    );
+
+    // 静的名前を持たないヘッダーはリテラル名の挿入命令になる
+    let literal_name_instruction = encoder
+        .insert(b"x-custom".to_vec(), b"custom-value".to_vec())
+        .expect("テスト用エントリの挿入に成功すること");
+    assert!(
+        matches!(
+            literal_name_instruction,
+            EncoderInstruction::InsertWithLiteralName { .. }
+        ),
+        "静的名前を持たないエントリはリテラル名の挿入命令になること: {literal_name_instruction:?}"
+    );
+
+    // 命令をエンコーダーストリームへ書き込み、デコーダー側で適用する
+    let mut stream = EncoderStream::new();
+    stream.set_max_table_capacity(4096);
+    stream
+        .encode_instruction(&static_name_instruction)
+        .expect("テスト用命令のエンコードに成功すること");
+    stream
+        .encode_instruction(&literal_name_instruction)
+        .expect("テスト用命令のエンコードに成功すること");
+
+    let mut decoder = DynamicDecoder::new();
+    decoder.set_max_table_capacity(4096);
+    decoder
+        .set_table_capacity(4096)
+        .expect("テスト用容量の設定に成功すること");
+    let mut receiver = EncoderStreamReceiver::new();
+    receiver.set_max_table_capacity(4096);
+    receiver
+        .receive(stream.get_data())
+        .expect("テスト用の受信データが上限内であること");
+
+    let mut processed = 0;
+    while decoder
+        .process_encoder_instruction(&mut receiver)
+        .expect("テスト用命令の適用に成功すること")
+        .is_some()
+    {
+        processed += 1;
+    }
+    assert_eq!(processed, 2, "挿入命令を 2 件適用すること");
+    assert_eq!(
+        decoder.table().insert_count(),
+        2,
+        "デコーダーの挿入カウントがエンコーダーと一致すること"
+    );
+    let entry = decoder
+        .table()
+        .get_by_absolute_index(0)
+        .expect("1 件目のエントリが存在すること");
+    assert_eq!(entry.name, b":authority");
+    assert_eq!(entry.value, b"www.example.com");
+    let entry = decoder
+        .table()
+        .get_by_absolute_index(1)
+        .expect("2 件目のエントリが存在すること");
+    assert_eq!(entry.name, b"x-custom");
+    assert_eq!(entry.value, b"custom-value");
+
+    // 挿入済みエントリを参照してエンコードし、同期済みデコーダーで
+    // ブロックせず復号できること
+    let headers = vec![
+        Header::new(b":authority", b"www.example.com")
+            .expect("テスト用ヘッダーの構築に成功すること"),
+        Header::new(b"x-custom", b"custom-value").expect("テスト用ヘッダーの構築に成功すること"),
+    ];
+    let mut buf = vec![0u8; 256];
+    let len = encoder
+        .encode(&mut buf, &headers, 0)
+        .expect("テスト用フィールドセクションのエンコードに成功すること");
+    assert!(
+        encoder.last_required_insert_count() > 0,
+        "挿入済みエントリを参照すること"
+    );
+    match decoder
+        .decode(&buf[..len])
+        .expect("テスト用フィールドセクションのデコードに成功すること")
+    {
+        DecodeOutput::Decoded(decoded) => {
+            assert_eq!(decoded.len(), headers.len());
+            assert_eq!(decoded[0].name(), b":authority");
+            assert_eq!(decoded[0].value(), b"www.example.com");
+            assert_eq!(decoded[1].name(), b"x-custom");
+            assert_eq!(decoded[1].value(), b"custom-value");
+        }
+        DecodeOutput::Blocked => {
+            panic!("同期済みデコーダーはブロックせず復号できること");
+        }
+    }
+}
+
+#[test]
+fn dynamic_encoder_insert_reports_disabled_or_failed_insertion() {
+    // 動的テーブルが無効な間の挿入は DynamicTableDisabled になること
+    // (RFC 9204 Section 3.2.3)。
+    let mut encoder = DynamicEncoder::new();
+    assert_eq!(
+        encoder.insert(b"x-test".to_vec(), b"value".to_vec()),
+        Err(QpackError::DynamicTableDisabled),
+        "最大テーブル容量 0 では挿入できないこと"
+    );
+
+    // 容量を超えるエントリの挿入は InsertFailed になること
+    encoder.set_max_table_capacity(50);
+    encoder
+        .set_table_capacity(50)
+        .expect("テスト用容量の設定に成功すること");
+    assert_eq!(
+        encoder.insert(b"x-test".to_vec(), vec![b'v'; 64]),
+        Err(QpackError::InsertFailed),
+        "容量を超えるエントリは挿入できないこと"
+    );
+    assert_eq!(encoder.table().insert_count(), 0);
+}
+
+#[test]
+fn dynamic_decoder_set_table_capacity_is_checked() {
+    // 最大テーブル容量を超える capacity は拒否し、テーブルを変更しないこと。
+    let mut decoder = DynamicDecoder::new();
+    decoder.set_max_table_capacity(1024);
+
+    assert_eq!(
+        decoder.set_table_capacity(1025),
+        Err(QpackError::CapacityExceeded),
+        "最大容量を超える capacity は拒否されること"
+    );
+    assert_eq!(
+        decoder.table().max_capacity(),
+        0,
+        "拒否時にテーブルの容量を変更しないこと"
+    );
+
+    decoder
+        .set_table_capacity(1024)
+        .expect("最大容量ちょうどの設定に成功すること");
+    assert_eq!(decoder.table().max_capacity(), 1024);
+
+    decoder
+        .set_table_capacity(128)
+        .expect("容量の縮小に成功すること");
+    assert_eq!(decoder.table().max_capacity(), 128);
 }

@@ -311,6 +311,12 @@ pub enum QpackError {
     /// RFC 9204 Section 7.4: 実装が定めた文字列長の上限を超えた場合に返す。
     /// 宣言された長さと Huffman 復号後の出力長の上界を、復号・確保の前に検査する。
     StringTooLong,
+    /// 動的テーブルへの挿入に失敗した
+    ///
+    /// エントリが現在のテーブル容量を超える場合、または未 ack のフィールド
+    /// セクションから参照されているエントリを削除しないと収まらない場合に返す
+    /// (RFC 9204 Section 2.1.1 / 3.2.2)。
+    InsertFailed,
 }
 
 impl fmt::Display for QpackError {
@@ -334,6 +340,7 @@ impl fmt::Display for QpackError {
                 write!(f, "encoded field section exceeds implementation limit")
             }
             Self::StringTooLong => write!(f, "encoded string exceeds implementation limit"),
+            Self::InsertFailed => write!(f, "dynamic table insertion failed"),
         }
     }
 }

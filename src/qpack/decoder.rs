@@ -13,6 +13,7 @@ use std::fmt;
 use crate::error::QpackError;
 
 use super::dynamic_table::DynamicTable;
+use super::encoder_stream::{EncoderInstruction, EncoderStreamReceiver};
 use super::header::Header;
 use super::integer;
 use super::table::get_static_entry_u64;
@@ -427,8 +428,24 @@ impl DynamicDecoder {
     }
 
     /// 動的テーブル容量を設定
-    pub fn set_table_capacity(&mut self, capacity: u64) {
-        self.table.set_capacity(capacity);
+    ///
+    /// `capacity` が [`Self::set_max_table_capacity`] で設定した最大容量を
+    /// 超える場合は [`QpackError::CapacityExceeded`] を返し、テーブルを
+    /// 変更しない。実際の通信ではエンコーダーストリームの
+    /// Set Dynamic Table Capacity 命令で設定される (RFC 9204 Section 4.3.1)。
+    ///
+    /// # エラー
+    ///
+    /// - [`QpackError::CapacityExceeded`][]: 最大テーブル容量を超える
+    /// - [`QpackError::EvictionBlocked`][]: 縮小に未 ack 参照の削除が必要
+    pub fn set_table_capacity(&mut self, capacity: u64) -> Result<(), QpackError> {
+        if capacity > self.max_table_capacity {
+            return Err(QpackError::CapacityExceeded);
+        }
+        if !self.table.try_set_capacity(capacity) {
+            return Err(QpackError::EvictionBlocked);
+        }
+        Ok(())
     }
 
     /// 動的テーブルへの参照を取得
@@ -436,9 +453,22 @@ impl DynamicDecoder {
         &self.table
     }
 
-    /// 動的テーブルへの可変参照を取得
-    pub fn table_mut(&mut self) -> &mut DynamicTable {
-        &mut self.table
+    /// エンコーダーストリームの未完命令を 1 つ処理し、動的テーブルへ適用する
+    ///
+    /// `receiver` の受信バッファ先頭から命令をデコードし、成功したら動的
+    /// テーブルを更新して命令を返す。命令が途中までの場合は `Ok(None)` を
+    /// 返し、次のデータ到着を待つ (RFC 9204 Section 4.2 / 4.3)。
+    ///
+    /// # エラー
+    ///
+    /// 不正な命令、容量超過、無効なインデックスは
+    /// [`crate::error::ErrorCode::QpackEncoderStreamError`] の原因となる
+    /// [`QpackError`] として返る (RFC 9204 Section 4.3)。
+    pub fn process_encoder_instruction(
+        &mut self,
+        receiver: &mut EncoderStreamReceiver,
+    ) -> Result<Option<EncoderInstruction>, QpackError> {
+        receiver.process(&mut self.table)
     }
 
     /// エンコードされたフィールドセクションをデコード
@@ -947,10 +977,14 @@ mod tests {
             .set_table_capacity(1024)
             .expect("test: capacity within max");
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
 
         // 動的テーブルに同じエントリを挿入
-        encoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
+        encoder
+            .insert(b":authority".to_vec(), b"www.example.com".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
         decoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
 
         // エンコード
@@ -977,7 +1011,9 @@ mod tests {
     fn test_dynamic_decoder_with_dynamic_ref() {
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
 
         // 動的テーブルにエントリを挿入
         decoder.insert(b"custom-header".to_vec(), b"custom-value".to_vec());
@@ -1007,7 +1043,9 @@ mod tests {
     fn test_dynamic_decoder_blocking() {
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
 
         // 動的テーブルが空 (insert_count = 0) のまま
         // Required Insert Count = 1 を要求するエンコード済みデータ
@@ -1025,7 +1063,9 @@ mod tests {
     fn test_dynamic_decode_preserves_never_indexed_name_ref() {
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
         decoder.insert(b"x-name".to_vec(), b"table-value".to_vec());
 
         // Required Insert Count = 1 (エンコード値 2)、Delta Base = 0、
@@ -1054,7 +1094,9 @@ mod tests {
     fn test_dynamic_decode_preserves_never_indexed_post_base_name_ref() {
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
         decoder.insert(b"name0".to_vec(), b"v0".to_vec()); // abs=0
         decoder.insert(b"name1".to_vec(), b"v1".to_vec()); // abs=1
 
@@ -1084,7 +1126,9 @@ mod tests {
     fn test_dynamic_ref_absolute_index_exceeds_ric() {
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(4096);
-        decoder.set_table_capacity(1024);
+        decoder
+            .set_table_capacity(1024)
+            .expect("テスト用容量の設定に成功すること");
 
         // 動的テーブルにエントリを 3 つ挿入 (insert_count = 3)
         decoder.insert(b"name0".to_vec(), b"value0".to_vec()); // abs=0

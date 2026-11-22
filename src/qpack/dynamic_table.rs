@@ -171,7 +171,10 @@ impl DynamicTable {
     ///
     /// この値未満の absolute_index を持つエントリは evict できない。
     /// エンコーダーが未 ack フィールドセクションの参照状態に基づいて設定する。
-    pub fn set_eviction_limit(&mut self, limit: u64) {
+    ///
+    /// この制限を外部から操作すると未 ack 参照の保護を迂回できるため、
+    /// crate 内部 (`DynamicEncoder`) だけに公開する。
+    pub(crate) fn set_eviction_limit(&mut self, limit: u64) {
         self.eviction_limit = limit;
     }
 
@@ -179,10 +182,12 @@ impl DynamicTable {
     ///
     /// 容量が減少した場合、エントリをエビクトする。
     /// `eviction_limit` が削除を妨げる場合でも容量だけを更新するため、
-    /// `current_size > max_capacity` になり得る。エンコーダーは
-    /// [`Self::try_set_capacity`] を使うこと。デコーダーは eviction limit を
-    /// 設定しないため、この関数をそのまま使える。
-    pub fn set_capacity(&mut self, capacity: u64) {
+    /// `current_size > max_capacity` になり得る。外部から呼ぶと未 ack 参照の
+    /// 保護を迂回できるため crate 内部だけに公開し、利用側は
+    /// [`Self::try_set_capacity`] または所有者の checked API
+    /// ([`crate::qpack::DynamicEncoder::set_table_capacity`] /
+    /// [`crate::qpack::DynamicDecoder::set_table_capacity`]) を使うこと。
+    pub(crate) fn set_capacity(&mut self, capacity: u64) {
         self.max_capacity = capacity;
         self.evict_to_fit(0);
     }

@@ -196,6 +196,39 @@ impl EncoderStream {
         Ok(())
     }
 
+    /// 命令をエンコーダーストリームの wire 形式で書き込む
+    ///
+    /// [`crate::qpack::DynamicEncoder::insert`] が返す命令をそのまま送信
+    /// バッファへ積む入口。命令ごとの値域検査は各 `encode_*` メソッドへ委譲する
+    /// (RFC 9204 Section 4.3)。
+    ///
+    /// # エラー
+    ///
+    /// 各 `encode_*` メソッドと同じ条件でエラーを返す
+    /// ([`QpackError::DynamicTableDisabled`] /
+    /// [`QpackError::CapacityExceeded`])。
+    pub fn encode_instruction(
+        &mut self,
+        instruction: &EncoderInstruction,
+    ) -> Result<(), QpackError> {
+        match instruction {
+            EncoderInstruction::SetDynamicTableCapacity { capacity } => {
+                self.encode_set_capacity(*capacity)
+            }
+            EncoderInstruction::InsertWithNameReference {
+                is_static,
+                name_index,
+                value,
+            } => self.encode_insert_with_name_ref(*is_static, *name_index, value),
+            EncoderInstruction::InsertWithLiteralName { name, value } => {
+                self.encode_insert_with_literal_name(name, value)
+            }
+            EncoderInstruction::Duplicate { relative_index } => {
+                self.encode_duplicate(*relative_index)
+            }
+        }
+    }
+
     /// 送信データを取得
     pub fn get_data(&self) -> &[u8] {
         &self.send_buffer
@@ -615,6 +648,61 @@ mod tests {
         let data = stream.get_data();
         // 01xxxxxx prefix
         assert_eq!(data[0] & 0xc0, 0x40);
+    }
+
+    #[test]
+    fn test_encode_instruction_dispatches_each_variant() {
+        // encode_instruction が各命令を対応する wire 形式へ振り分けること。
+        let mut stream = EncoderStream::new();
+        stream.set_max_table_capacity(4096);
+
+        // Set Dynamic Table Capacity
+        stream
+            .encode_instruction(&EncoderInstruction::SetDynamicTableCapacity { capacity: 128 })
+            .expect("テスト用命令のエンコードに成功すること");
+        assert_eq!(stream.get_data(), &[0x3f, 0x61]);
+
+        // Insert With Name Reference (静的)
+        stream.consume_data(stream.get_data().len());
+        stream
+            .encode_instruction(&EncoderInstruction::InsertWithNameReference {
+                is_static: true,
+                name_index: 0,
+                value: b"example.com".to_vec(),
+            })
+            .expect("テスト用命令のエンコードに成功すること");
+        assert_eq!(stream.get_data()[0], 0xc0);
+
+        // Insert With Literal Name
+        stream.consume_data(stream.get_data().len());
+        stream
+            .encode_instruction(&EncoderInstruction::InsertWithLiteralName {
+                name: b"x-test".to_vec(),
+                value: b"value".to_vec(),
+            })
+            .expect("テスト用命令のエンコードに成功すること");
+        assert_eq!(stream.get_data()[0] & 0xc0, 0x40);
+
+        // Duplicate
+        stream.consume_data(stream.get_data().len());
+        stream
+            .encode_instruction(&EncoderInstruction::Duplicate { relative_index: 5 })
+            .expect("テスト用命令のエンコードに成功すること");
+        assert_eq!(stream.get_data(), &[0x05]);
+    }
+
+    #[test]
+    fn test_encode_instruction_rejects_when_table_disabled() {
+        // 最大テーブル容量が 0 の間は挿入命令を生成できない
+        // (RFC 9204 Section 3.2.3)。
+        let mut stream = EncoderStream::new();
+        assert_eq!(
+            stream.encode_instruction(&EncoderInstruction::InsertWithLiteralName {
+                name: b"x-test".to_vec(),
+                value: b"value".to_vec(),
+            }),
+            Err(QpackError::DynamicTableDisabled)
+        );
     }
 
     #[test]

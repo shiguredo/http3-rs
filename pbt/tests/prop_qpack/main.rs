@@ -128,7 +128,11 @@ fn prop_capacity_change_maintains_invariant() -> noprop::TestResult {
             let _ = table.insert(name, value);
         }
 
-        table.set_capacity(new_capacity);
+        // 容量変更は checked API 経由で行い、未 ack 参照の保護を迂回しない。
+        assert!(
+            table.try_set_capacity(new_capacity),
+            "テストでは eviction limit を設定しないため容量変更に成功すること"
+        );
 
         assert!(
             table.current_size() <= table.max_capacity(),
@@ -1119,13 +1123,32 @@ fn prop_dynamic_encoder_decoder_roundtrip() -> noprop::TestResult {
 
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
-        decoder.set_table_capacity(DYNAMIC_TABLE_CAPACITY);
+        decoder
+            .set_table_capacity(DYNAMIC_TABLE_CAPACITY)
+            .expect("PBT: capacity matches max_table_capacity");
 
-        // エンコーダーとデコーダーに同じエントリを挿入してテーブルを同期させる
+        // 挿入とエンコーダーストリーム命令の生成を 1 つの API で行い、その命令を
+        // デコーダーへ適用してテーブルを同期させる (RFC 9204 Section 4.3)。
+        let mut encoder_stream = EncoderStream::new();
+        encoder_stream.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
         for (name, value) in &entries {
-            encoder.insert(name.clone(), value.clone());
-            decoder.insert(name.clone(), value.clone());
+            let instruction = encoder
+                .insert(name.clone(), value.clone())
+                .expect("PBT: insert within capacity");
+            encoder_stream
+                .encode_instruction(&instruction)
+                .expect("PBT: instruction encoding");
         }
+        let mut receiver = EncoderStreamReceiver::new();
+        receiver.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
+        receiver
+            .receive(encoder_stream.get_data())
+            .expect("PBT: encoder stream data within limit");
+        while decoder
+            .process_encoder_instruction(&mut receiver)
+            .expect("PBT: valid encoder instruction")
+            .is_some()
+        {}
 
         let mut buf = vec![0u8; 64 * 1024];
         let Some(len) = encoder.encode(&mut buf, &headers, 0) else {
@@ -1163,7 +1186,14 @@ fn prop_blocked_then_unblocked() -> noprop::TestResult {
         encoder
             .set_table_capacity(DYNAMIC_TABLE_CAPACITY)
             .expect("PBT: capacity matches max_table_capacity");
-        encoder.insert(entry_name.clone(), entry_value.clone());
+        let mut encoder_stream = EncoderStream::new();
+        encoder_stream.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
+        let instruction = encoder
+            .insert(entry_name.clone(), entry_value.clone())
+            .expect("PBT: insert within capacity");
+        encoder_stream
+            .encode_instruction(&instruction)
+            .expect("PBT: instruction encoding");
 
         let headers = vec![wire_header(&entry_name, &entry_value)];
         let mut buf = vec![0u8; 64 * 1024];
@@ -1175,25 +1205,22 @@ fn prop_blocked_then_unblocked() -> noprop::TestResult {
         // デコーダー側: テーブル空でデコード → Blocked 期待
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
-        decoder.set_table_capacity(DYNAMIC_TABLE_CAPACITY);
+        decoder
+            .set_table_capacity(DYNAMIC_TABLE_CAPACITY)
+            .expect("PBT: capacity matches max_table_capacity");
         let first_result = decoder.decode(&encoded);
 
-        // エンコーダーストリーム命令で decoder のテーブルを更新
-        let mut enc_stream = EncoderStream::new();
-        let _ = enc_stream.encode_insert_with_literal_name(&entry_name, &entry_value);
-        let stream_data = enc_stream.get_data().to_vec();
-
+        // EncoderStream 命令で decoder のテーブルを更新する
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
         receiver
-            .receive(&stream_data)
+            .receive(encoder_stream.get_data())
             .expect("テスト用の受信データが上限内であること");
-        loop {
-            match receiver.process(decoder.table_mut()) {
-                Ok(None) | Err(_) => break,
-                Ok(Some(_)) => {}
-            }
-        }
+        while decoder
+            .process_encoder_instruction(&mut receiver)
+            .expect("PBT: valid encoder instruction")
+            .is_some()
+        {}
 
         // テーブル更新後のデコード
         let second_result = decoder.decode(&encoded);

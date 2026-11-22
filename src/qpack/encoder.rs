@@ -13,6 +13,7 @@ use std::fmt;
 use crate::error::QpackError;
 
 use super::dynamic_table::DynamicTable;
+use super::encoder_stream::EncoderInstruction;
 use super::header::Header;
 use super::integer;
 use super::table::find_static_entry;
@@ -199,11 +200,6 @@ impl DynamicEncoder {
     /// 動的テーブルへの参照を取得
     pub fn table(&self) -> &DynamicTable {
         &self.table
-    }
-
-    /// 動的テーブルへの可変参照を取得
-    pub fn table_mut(&mut self) -> &mut DynamicTable {
-        &mut self.table
     }
 
     /// Known Received Count を取得
@@ -667,9 +663,53 @@ impl DynamicEncoder {
         super::wire::encode_string(buf, data, self.use_huffman)
     }
 
-    /// エントリを動的テーブルに挿入
-    pub fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) -> Option<u64> {
-        self.table.insert(name, value)
+    /// エントリを動的テーブルに挿入し、対応するエンコーダーストリーム命令を返す
+    ///
+    /// 戻り値の [`EncoderInstruction`] をエンコーダーストリームへ書き込むことで、
+    /// デコーダーの動的テーブルと同期する。命令を送らずに挿入したエントリを
+    /// 参照すると、デコーダーは Required Insert Count を満たせずブロックする
+    /// (RFC 9204 Section 2.1.2 / 4.3)。
+    ///
+    /// 静的名前を持つヘッダーは Insert With Name Reference を、それ以外は
+    /// Insert With Literal Name を返す (RFC 9204 Section 4.3.2 / 4.3.3)。
+    ///
+    /// # エラー
+    ///
+    /// - [`QpackError::DynamicTableDisabled`][]:
+    ///   `max_table_capacity` が 0 (RFC 9204 Section 3.2.3)
+    /// - [`QpackError::InsertFailed`][]:
+    ///   エントリが容量を超えるか、未 ack のフィールドセクションから参照されて
+    ///   いるエントリを削除しないと収まらない
+    ///   (RFC 9204 Section 2.1.1 / 3.2.2)
+    pub fn insert(
+        &mut self,
+        name: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<EncoderInstruction, QpackError> {
+        // 動的テーブルが無効な間は挿入もエンコーダーストリーム命令の送信も
+        // 禁止される (RFC 9204 Section 3.2.3)。
+        if self.max_table_capacity == 0 {
+            return Err(QpackError::DynamicTableDisabled);
+        }
+
+        // 静的名前参照が使える場合は、テーブルへ名前を渡す前に索引を求める。
+        let (_, static_name) = find_static_entry(&name, b"");
+        if let Some(index) = static_name {
+            // 値は命令が所有するため、テーブルへは複製を渡す。
+            if self.table.insert(name, value.clone()).is_none() {
+                return Err(QpackError::InsertFailed);
+            }
+            return Ok(EncoderInstruction::InsertWithNameReference {
+                is_static: true,
+                name_index: index as u64,
+                value,
+            });
+        }
+
+        if self.table.insert(name.clone(), value.clone()).is_none() {
+            return Err(QpackError::InsertFailed);
+        }
+        Ok(EncoderInstruction::InsertWithLiteralName { name, value })
     }
 }
 
@@ -927,7 +967,9 @@ mod tests {
             .set_table_capacity(1024)
             .expect("test: capacity within max");
         encoder.set_peer_max_blocked_streams(100);
-        encoder.insert(b"authorization".to_vec(), b"Bearer super-secret".to_vec());
+        encoder
+            .insert(b"authorization".to_vec(), b"Bearer super-secret".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
 
         let headers = vec![
             Header::new(b"authorization", b"Bearer super-secret")
@@ -978,7 +1020,9 @@ mod tests {
         encoder.set_peer_max_blocked_streams(100);
 
         // 動的テーブルにエントリを挿入
-        encoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
+        encoder
+            .insert(b":authority".to_vec(), b"www.example.com".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
         assert_eq!(encoder.table().len(), 1);
 
         // エンコード
@@ -1005,7 +1049,9 @@ mod tests {
         encoder.set_peer_max_blocked_streams(2);
 
         // 動的テーブルにエントリを挿入
-        encoder.insert(b":authority".to_vec(), b"www.example.com".to_vec());
+        encoder
+            .insert(b":authority".to_vec(), b"www.example.com".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
 
         // blocked_streams_count < peer_max_blocked_streams: 動的テーブルを使用
         let headers =
@@ -1036,7 +1082,9 @@ mod tests {
 
         // :method = GET は静的テーブルにある (インデックス 17)
         // しかし、動的テーブルに追加すると動的テーブルが優先される
-        encoder.insert(b":method".to_vec(), b"GET".to_vec());
+        encoder
+            .insert(b":method".to_vec(), b"GET".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
 
         let headers = vec![Header::new(b":method", b"GET").expect("test must succeed")];
         let mut buf = vec![0u8; 64];
@@ -1107,9 +1155,15 @@ mod tests {
             .expect("test: capacity within max");
         encoder.set_peer_max_blocked_streams(100);
 
-        encoder.insert(b"name1".to_vec(), b"value1".to_vec());
-        encoder.insert(b"name2".to_vec(), b"value2".to_vec());
-        encoder.insert(b"name3".to_vec(), b"value3".to_vec());
+        encoder
+            .insert(b"name1".to_vec(), b"value1".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+        encoder
+            .insert(b"name2".to_vec(), b"value2".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+        encoder
+            .insert(b"name3".to_vec(), b"value3".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
         assert_eq!(encoder.table().current_size(), 129);
 
         // RIC=1 の未 ack セクションが abs=0 を参照している
