@@ -283,6 +283,7 @@ impl H3ServerConnection {
                         name,
                         value,
                         stream_id: sid,
+                        ..
                     } if sid == stream_id => {
                         headers.push((name, value));
                     }

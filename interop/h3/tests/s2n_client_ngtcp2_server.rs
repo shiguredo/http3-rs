@@ -327,6 +327,7 @@ async fn test_status_404() {
                     stream_id,
                     name,
                     value,
+                    ..
                 } => {
                     if name == b":path" {
                         request_paths.insert(stream_id, value);

@@ -526,6 +526,7 @@ where
                 stream_id,
                 name,
                 value,
+                ..
             } => {
                 wt.request_headers
                     .entry(stream_id)

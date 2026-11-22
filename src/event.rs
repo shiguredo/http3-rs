@@ -233,6 +233,13 @@ pub enum Event {
         name: Vec<u8>,
         /// ヘッダー値
         value: Vec<u8>,
+        /// N ビット (never-indexed)
+        ///
+        /// RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2。true の場合、
+        /// このヘッダーは中間プロキシで圧縮してはならない。中継する場合は
+        /// `Header::with_never_indexed(true)` で再構築し、Indexed Field Line
+        /// に変換しないこと。
+        never_indexed: bool,
     },
     /// ヘッダー受信完了
     HeadersEnd {
@@ -296,6 +303,7 @@ impl core::fmt::Debug for Event {
                 stream_id,
                 name,
                 value,
+                never_indexed,
             } => {
                 // 機密ヘッダーの値はログやエラーメッセージに残さないよう伏せる。
                 // `Header` の `Debug` と同じ判定を使う。
@@ -309,6 +317,7 @@ impl core::fmt::Debug for Event {
                     .field("stream_id", stream_id)
                     .field("name", &String::from_utf8_lossy(name))
                     .field("value", &value)
+                    .field("never_indexed", never_indexed)
                     .finish()
             }
             Self::HeadersEnd { stream_id } => f
@@ -409,6 +418,7 @@ mod tests {
             stream_id: 0,
             name: b"cookie".to_vec(),
             value: b"session=secret".to_vec(),
+            never_indexed: false,
         };
         let debug = format!("{event:?}");
         assert!(
@@ -424,6 +434,7 @@ mod tests {
             stream_id: 0,
             name: b"authorization".to_vec(),
             value: b"Bearer secret-token".to_vec(),
+            never_indexed: false,
         };
         let debug = format!("{event:?}");
         assert!(
@@ -437,6 +448,7 @@ mod tests {
             stream_id: 0,
             name: b"AUTHORIZATION".to_vec(),
             value: b"Bearer secret-token".to_vec(),
+            never_indexed: false,
         };
         let debug = format!("{event:?}");
         assert!(
@@ -456,11 +468,29 @@ mod tests {
             stream_id: 0,
             name: b"x-test".to_vec(),
             value: b"hello".to_vec(),
+            never_indexed: false,
         };
         let debug = format!("{event:?}");
         assert!(
             debug.contains("hello"),
             "機密でないヘッダーの値は表示されること: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_event_header_debug_shows_never_indexed() {
+        // N ビット (never-indexed) は中継時の圧縮可否を決めるため、
+        // Debug 出力からも読み取れること。
+        let event = Event::Header {
+            stream_id: 0,
+            name: b"x-test".to_vec(),
+            value: b"hello".to_vec(),
+            never_indexed: true,
+        };
+        let debug = format!("{event:?}");
+        assert!(
+            debug.contains("never_indexed: true"),
+            "N=1 が Debug 出力に表示されること: {debug}"
         );
     }
 }

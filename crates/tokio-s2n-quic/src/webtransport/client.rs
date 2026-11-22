@@ -728,6 +728,8 @@ mod tests {
             stream_id: STREAM_ID,
             name: name.to_vec(),
             value: value.to_vec(),
+            // N ビットはこのクレートのテストでは扱わない
+            never_indexed: false,
         }
     }
 

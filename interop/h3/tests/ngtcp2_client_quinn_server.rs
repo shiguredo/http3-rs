@@ -46,6 +46,7 @@ async fn run_ngtcp2_client(
                     stream_id: _,
                     name,
                     value,
+                    ..
                 } => {
                     eprintln!(
                         "[ngtcp2 client]   {}: {}",

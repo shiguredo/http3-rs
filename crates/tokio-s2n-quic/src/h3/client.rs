@@ -250,6 +250,7 @@ impl H3Client {
                         name,
                         value,
                         stream_id: sid,
+                        ..
                     } if sid == stream_id => {
                         response_headers.push((name, value));
                     }

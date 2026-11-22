@@ -1,6 +1,8 @@
 //! 統合テスト: クライアント・サーバー間の通信シミュレーション
 
-use shiguredo_http3::{ClientConnection, Event, Header, ServerConnection, Settings, VarInt};
+use shiguredo_http3::{
+    ClientConnection, Event, Header, QpackEncoder, ServerConnection, Settings, VarInt,
+};
 
 fn vi(value: u64) -> VarInt {
     VarInt::new(value).expect("test must succeed")
@@ -75,6 +77,7 @@ fn test_client_server_exchange() -> Result<(), Box<dyn std::error::Error>> {
                 stream_id: sid,
                 name,
                 value,
+                ..
             }) => {
                 assert_eq!(sid, stream_id);
                 received_headers.push((name, value));
@@ -296,4 +299,104 @@ fn test_custom_settings() {
     assert_eq!(local.max_field_section_size, Some(vi(8192)));
     assert_eq!(local.qpack_max_table_capacity, Some(vi(4096)));
     assert_eq!(local.qpack_blocked_streams, Some(vi(100)));
+}
+
+/// N ビット (never-indexed) が Event::Header まで伝達され、中継プロキシが
+/// 受信ヘッダーを再エンコードしても Indexed Field Line に変換しないこと
+/// (RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2)。
+#[test]
+fn test_never_indexed_header_is_propagated_and_not_indexed_on_reencode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut client = ClientConnection::with_default_settings();
+    let mut server = ServerConnection::with_default_settings();
+
+    client.set_control_stream_id(2)?;
+    server.set_control_stream_id(3)?;
+
+    let (client_ctrl_data, _) = client.take_stream_data(2).expect("test must succeed");
+    let (server_ctrl_data, _) = server.take_stream_data(3).expect("test must succeed");
+    server.feed_stream(2, &client_ctrl_data, false)?;
+    client.feed_stream(3, &server_ctrl_data, false)?;
+    let _ = client.poll_event()?;
+    let _ = server.poll_event()?;
+
+    // authorization を N=1 にして送信する。中継プロキシはこのヘッダーを
+    // 圧縮してはならない。
+    let request_headers = vec![
+        Header::new(b":method", b"GET").expect("test must succeed"),
+        Header::new(b":path", b"/").expect("test must succeed"),
+        Header::new(b":scheme", b"https").expect("test must succeed"),
+        Header::new(b":authority", b"example.com").expect("test must succeed"),
+        Header::new(b"authorization", b"Bearer secret")
+            .expect("test must succeed")
+            .with_never_indexed(true),
+    ];
+    let stream_id = client.send_request(&request_headers, true)?;
+    let (request_data, _) = client
+        .take_stream_data(stream_id)
+        .expect("test must succeed");
+    server.feed_stream(stream_id, &request_data, true)?;
+
+    // サーバー側の Event::Header で N ビットが保持されていること。
+    let mut never_indexed_headers = Vec::new();
+    let mut other_headers = Vec::new();
+    for event in server.drain_events()? {
+        if let Event::Header {
+            name,
+            value,
+            never_indexed,
+            ..
+        } = event
+        {
+            if never_indexed {
+                never_indexed_headers.push((name, value));
+            } else {
+                other_headers.push((name, value));
+            }
+        }
+    }
+    assert_eq!(
+        never_indexed_headers,
+        vec![(b"authorization".to_vec(), b"Bearer secret".to_vec())],
+        "N=1 のヘッダーだけが never_indexed=true で通知されること"
+    );
+    assert!(
+        other_headers
+            .iter()
+            .any(|(name, value)| name == b":method" && value == b"GET"),
+        "N=0 のヘッダーは never_indexed=false で通知されること"
+    );
+
+    // 中継プロキシを模して Event::Header の名前・値・N ビットから Header を
+    // 再構築し、受信側と同じ静的エンコーダーで再エンコードする。
+    let (name, value) = never_indexed_headers
+        .pop()
+        .expect("N=1 のヘッダーが 1 件あること");
+    let relayed = Header::new(&name, &value)
+        .expect("受信したヘッダーの再構築に成功すること")
+        .with_never_indexed(true);
+    let mut encoder = QpackEncoder::new().use_huffman(false);
+    let mut buf = vec![0u8; 256];
+    let len = encoder
+        .encode(&mut buf, &[relayed], 0)
+        .expect("再エンコードに成功すること");
+
+    // Required Insert Count (1 バイト) と Delta Base (1 バイト) の後の
+    // 最初のフィールド行は 0x7x (01 11 xxxx: Literal with Name Reference,
+    // N=1, T=1) であり、Indexed Field Line (0x8x / 0xcx) ではないこと。
+    assert!(len > 2, "フィールド行が出力されること: {len}");
+    assert_eq!(
+        buf[2] & 0x80,
+        0,
+        "N=1 が Indexed Field Line (最上位ビット 1) に変換されないこと: {:#04x}",
+        buf[2]
+    );
+    assert_eq!(
+        buf[2] & 0x60,
+        0x60,
+        "Literal with Name Reference で N=1 が立つこと: {:#04x}",
+        buf[2]
+    );
+
+    Ok(())
 }

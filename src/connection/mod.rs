@@ -1892,6 +1892,7 @@ impl Connection {
                 stream_id,
                 name: header.name().to_vec(),
                 value: header.value().to_vec(),
+                never_indexed: header.never_indexed(),
             });
         }
         self.events.push_back(Event::HeadersEnd { stream_id });
