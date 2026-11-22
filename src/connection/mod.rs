@@ -1247,11 +1247,7 @@ impl Connection {
                 continue;
             };
 
-            match self
-                .qpack_dynamic_decoder
-                .decode(&encoded)
-                .map_err(Error::Qpack)?
-            {
+            match self.decode_qpack_field_section(&encoded)? {
                 DecodeOutput::Decoded(headers) => {
                     // ブロック解除: フラグをクリアする
                     if let Some(stream) = self.streams.get_mut(&stream_id) {
@@ -1670,6 +1666,19 @@ impl Connection {
         Ok(())
     }
 
+    /// QPACK フィールドセクションをデコードし、失敗を接続エラーに分類する
+    ///
+    /// 不正なフィールドセクション、削除済みエントリや Required Insert Count
+    /// 以上の絶対インデックスの参照、実装上限超過は `QPACK_DECOMPRESSION_FAILED`
+    /// の接続エラーとして扱う (RFC 9204 Section 2.2.3 / 3.1 / 4.5.1.1 / 7.4)。
+    /// `Error::Qpack` のまま返すと `remember_connection_error` に記録されず、
+    /// 接続が回復不能な状態になったことを統合層へ伝えられない。
+    fn decode_qpack_field_section(&mut self, encoded: &[u8]) -> Result<DecodeOutput, Error> {
+        self.qpack_dynamic_decoder
+            .decode(encoded)
+            .map_err(|_| Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+    }
+
     /// ストリームのフレームを処理する
     ///
     /// `handle_bidirectional_stream` と `retry_blocked_streams` の両方から呼ばれる。
@@ -1694,11 +1703,7 @@ impl Connection {
                     let is_trailer = false;
                     self.check_encoded_field_section_size(&encoded)?;
 
-                    match self
-                        .qpack_dynamic_decoder
-                        .decode(&encoded)
-                        .map_err(Error::Qpack)?
-                    {
+                    match self.decode_qpack_field_section(&encoded)? {
                         DecodeOutput::Decoded(headers) => {
                             self.emit_header_events(stream_id, headers, is_trailer)?;
                         }
@@ -1725,11 +1730,7 @@ impl Connection {
                 RawReceivedData::Trailers(encoded) => {
                     let is_trailer = true;
                     self.check_encoded_field_section_size(&encoded)?;
-                    match self
-                        .qpack_dynamic_decoder
-                        .decode(&encoded)
-                        .map_err(Error::Qpack)?
-                    {
+                    match self.decode_qpack_field_section(&encoded)? {
                         DecodeOutput::Decoded(headers) => {
                             self.emit_header_events(stream_id, headers, is_trailer)?;
                         }
@@ -3618,8 +3619,11 @@ mod tests {
         // 空の HEADERS フレーム: type=0x01, length=0x00
         // QPACK でデコード失敗するがリクエストストリームとしてディスパッチされたことを確認
         let err = conn.feed_stream(0, &[0x01, 0x00], false).unwrap_err();
-        // 空の HEADERS ペイロードは QPACK デコード失敗
-        assert!(matches!(err, Error::Qpack(_)));
+        // 空の HEADERS ペイロードの QPACK デコード失敗は接続エラーになる
+        assert!(matches!(
+            err,
+            Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+        ));
     }
 
     #[test]
@@ -4127,9 +4131,13 @@ mod tests {
         conn.wt_sessions.insert(0, session);
 
         // サーバー側のローカル開始 bidi (stream_id=1) をリクエストストリームとして処理する
-        // 空の HEADERS フレーム (type=0x01, length=0x00) は QPACK デコード失敗になる
+        // 空の HEADERS フレーム (type=0x01, length=0x00) は QPACK デコード失敗になり、
+        // QPACK_DECOMPRESSION_FAILED の接続エラーとして扱われる
         let err = conn.feed_stream(1, &[0x01, 0x00], false).unwrap_err();
-        assert!(matches!(err, Error::Qpack(_)));
+        assert!(matches!(
+            err,
+            Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+        ));
         // リクエストストリームが作成済みなので登録は拒否される
         let err = conn.register_local_wt_stream(0, 1).unwrap_err();
         assert!(matches!(
@@ -8442,6 +8450,51 @@ mod tests {
     // -------------------------------------------------------------------------
     // QPACK 受信バッファ上限 (QP-SEC-03)
     // -------------------------------------------------------------------------
+
+    /// 不正なフィールドセクションの QPACK デコード失敗は
+    /// `QPACK_DECOMPRESSION_FAILED` の接続エラーとして扱われ、同じストリームへ
+    /// DATA を送っても Data イベントが発行されないこと。
+    #[test]
+    fn test_qpack_decode_failure_is_connection_error_and_rejects_data() {
+        let mut conn = Connection::server(Settings::default());
+
+        // HEADERS フレーム (型 0x01、長さ 1、QPACK ペイロード 1 バイト)。
+        // フィールドセクションとして短すぎるため QPACK デコードに失敗する。
+        let err = conn
+            .feed_stream(0, &[0x01, 0x01, 0x00], false)
+            .expect_err("不正な HEADERS は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "QPACK デコード失敗は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+        );
+
+        // 接続エラー状態が記録され、イベントは発行されていない。
+        assert!(
+            conn.poll_event().is_err(),
+            "接続エラー状態が記録されていること"
+        );
+        assert!(
+            conn.events.is_empty(),
+            "不正な HEADERS で Data 以外のイベントも発行されないこと"
+        );
+
+        // 同じストリームへ DATA を送っても接続エラーで拒否され、
+        // Data イベントは発行されない。
+        let err = conn
+            .feed_stream(0, &[0x00, 0x01, b'x'], false)
+            .expect_err("接続エラー後の DATA は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "接続エラー後の受信は同じ接続エラーで拒否されること: {err:?}"
+        );
+        assert!(conn.events.is_empty(), "Data イベントが発行されないこと");
+    }
 
     /// QPACK ブロック中のストリームにデータを追加し続けても、
     /// 受信バッファが上限を超えて増え続けないこと。
