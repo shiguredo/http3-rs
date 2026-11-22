@@ -42,7 +42,7 @@ fn prop_integer_roundtrip_slice() -> noprop::TestResult {
         let prefix = raw_prefix & prefix_mask;
 
         let mut buf = vec![0u8; 16];
-        // 16 バイトバッファは 62 ビット値の最大エンコード長 (9 バイト) に対して十分
+        // 16 バイトバッファは 62 ビット値の最大エンコード長 (10 バイト) に対して十分
         let encoded_len = integer::encode_integer(&mut buf, value, prefix_bits, prefix)
             .expect("16 バイトバッファはエンコードに十分");
 
