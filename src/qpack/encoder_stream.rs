@@ -9,6 +9,8 @@
 //! - Insert with Literal Name (01 prefix)
 //! - Duplicate (000 prefix)
 
+use std::fmt;
+
 use crate::error::QpackError;
 
 use super::DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE;
@@ -19,7 +21,7 @@ use super::table::get_static_entry_u64;
 use super::wire::try_usize;
 
 /// エンコーダーストリーム命令
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum EncoderInstruction {
     /// 動的テーブル容量を設定 (Section 4.3.1)
     SetDynamicTableCapacity { capacity: u64 },
@@ -35,10 +37,42 @@ pub enum EncoderInstruction {
     Duplicate { relative_index: u64 },
 }
 
+impl fmt::Debug for EncoderInstruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 命令が運ぶヘッダー値はログから復元されると認証情報などの漏えいに
+        // なるため、長さだけを表示する。リテラル名は種類の識別に必要なため
+        // 残し、制御文字によるログ注入を避けるため ASCII エスケープする。
+        match self {
+            Self::SetDynamicTableCapacity { capacity } => f
+                .debug_struct("SetDynamicTableCapacity")
+                .field("capacity", capacity)
+                .finish(),
+            Self::InsertWithNameReference {
+                is_static,
+                name_index,
+                value,
+            } => f
+                .debug_struct("InsertWithNameReference")
+                .field("is_static", is_static)
+                .field("name_index", name_index)
+                .field("value_len", &value.len())
+                .finish(),
+            Self::InsertWithLiteralName { name, value } => f
+                .debug_struct("InsertWithLiteralName")
+                .field("name", &format_args!("{}", name.escape_ascii()))
+                .field("value_len", &value.len())
+                .finish(),
+            Self::Duplicate { relative_index } => f
+                .debug_struct("Duplicate")
+                .field("relative_index", relative_index)
+                .finish(),
+        }
+    }
+}
+
 /// エンコーダーストリーム
 ///
 /// エンコーダー側で使用し、動的テーブルの更新命令を生成・送信する。
-#[derive(Debug)]
 pub struct EncoderStream {
     /// 送信バッファ
     send_buffer: Vec<u8>,
@@ -49,6 +83,16 @@ pub struct EncoderStream {
 impl Default for EncoderStream {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for EncoderStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 送信バッファにはヘッダー値の生データが含まれ得るため、長さだけを表示する。
+        f.debug_struct("EncoderStream")
+            .field("pending_len", &self.send_buffer.len())
+            .field("max_table_capacity", &self.max_table_capacity)
+            .finish()
     }
 }
 
@@ -175,7 +219,6 @@ impl EncoderStream {
 /// エンコーダーストリームレシーバー
 ///
 /// デコーダー側で使用し、エンコーダーからの命令を受信・処理する。
-#[derive(Debug)]
 pub struct EncoderStreamReceiver {
     /// 受信バッファ
     recv_buffer: Vec<u8>,
@@ -191,6 +234,18 @@ pub struct EncoderStreamReceiver {
 impl Default for EncoderStreamReceiver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for EncoderStreamReceiver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 受信バッファにはピアが送ったヘッダー値の生データが含まれ得るため、
+        // 長さだけを表示する。
+        f.debug_struct("EncoderStreamReceiver")
+            .field("buffered_len", &self.recv_buffer.len())
+            .field("max_table_capacity", &self.max_table_capacity)
+            .field("max_buffer_size", &self.max_buffer_size)
+            .finish()
     }
 }
 

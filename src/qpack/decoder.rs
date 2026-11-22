@@ -8,6 +8,7 @@
 //! - `DynamicDecoder`: 動的テーブルも使用する拡張デコーダー
 
 use std::borrow::Cow;
+use std::fmt;
 
 use crate::error::QpackError;
 
@@ -320,7 +321,6 @@ impl Decoder {
 /// 動的テーブル対応 QPACK デコーダー (RFC 9204)
 ///
 /// 静的テーブルと動的テーブルの両方を使用してヘッダーをデコードする。
-#[derive(Debug)]
 pub struct DynamicDecoder {
     /// 動的テーブル
     table: DynamicTable,
@@ -345,6 +345,27 @@ pub struct DynamicDecoder {
 impl Default for DynamicDecoder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for DynamicDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 動的テーブルのエントリ値は `DynamicTable` の Debug 実装で伏せられる。
+        // それ以外のフィールドは数値だけなのでそのまま表示する。
+        f.debug_struct("DynamicDecoder")
+            .field("table", &self.table)
+            .field("max_field_section_size", &self.max_field_section_size)
+            .field(
+                "max_encoded_field_section_size",
+                &self.max_encoded_field_section_size,
+            )
+            .field("max_string_length", &self.max_string_length)
+            .field("max_table_capacity", &self.max_table_capacity)
+            .field(
+                "last_required_insert_count",
+                &self.last_required_insert_count,
+            )
+            .finish()
     }
 }
 

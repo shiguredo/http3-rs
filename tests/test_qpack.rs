@@ -2,7 +2,8 @@ use shiguredo_http3::QpackError;
 use shiguredo_http3::qpack::huffman;
 use shiguredo_http3::qpack::{
     DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_STRING_LENGTH, DecodeOutput, Decoder,
-    DynamicDecoder, Encoder, Header,
+    DynamicDecoder, DynamicEncoder, DynamicTable, Encoder, EncoderInstruction, EncoderStream,
+    EncoderStreamReceiver, Header,
 };
 
 #[test]
@@ -371,5 +372,143 @@ fn dynamic_decoder_enforces_encoded_field_section_and_string_limits() {
     assert!(
         matches!(decoder.decode(&literal), Err(QpackError::StringTooLong)),
         "動的デコーダーでも宣言長が上限を超える文字列は拒否されること"
+    );
+}
+
+// -------------------------------------------------------------------------
+// Debug 出力の秘匿 (QPACK 動的テーブルと命令)
+// -------------------------------------------------------------------------
+
+/// ヘッダー値が `Debug` に文字列としても数値配列としても現れないことを確認する
+fn assert_debug_redacts_value(debug: &str, value: &[u8]) {
+    let value_text = String::from_utf8_lossy(value);
+    assert!(
+        !debug.contains(value_text.as_ref()),
+        "ヘッダー値が文字列として Debug に現れてはならない: {debug}"
+    );
+    let value_array = format!("{value:?}");
+    assert!(
+        !debug.contains(&value_array),
+        "ヘッダー値が数値配列として Debug に現れてはならない: {debug}"
+    );
+}
+
+#[test]
+fn qpack_dynamic_state_debug_redacts_header_values() {
+    // 動的テーブル / エンコーダー / デコーダーの Debug に、機密ヘッダーの値が
+    // 復元可能な形で現れないこと。名前はデバッグの実用性のため残す。
+    let secret = b"Bearer super-secret";
+    let mut table = DynamicTable::with_capacity(4096);
+    table
+        .insert(b"authorization".to_vec(), secret.to_vec())
+        .expect("テスト用エントリの挿入に成功すること");
+    let debug = format!("{table:?}");
+    assert!(
+        debug.contains("authorization"),
+        "デバッグ用にヘッダー名は残ること: {debug}"
+    );
+    assert!(
+        debug.contains("value_len"),
+        "値の長さは表示されること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, secret);
+
+    let mut encoder = DynamicEncoder::new();
+    encoder.set_max_table_capacity(4096);
+    encoder
+        .set_table_capacity(1024)
+        .expect("テスト用容量の設定に成功すること");
+    encoder.insert(b"cookie".to_vec(), b"session=secret-token".to_vec());
+    let debug = format!("{encoder:?}");
+    assert!(
+        debug.contains("cookie"),
+        "デバッグ用にヘッダー名は残ること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, b"session=secret-token");
+
+    let mut decoder = DynamicDecoder::new();
+    decoder.set_max_table_capacity(4096);
+    decoder.set_table_capacity(1024);
+    decoder.insert(b"set-cookie".to_vec(), b"id=secret-token".to_vec());
+    let debug = format!("{decoder:?}");
+    assert!(
+        debug.contains("set-cookie"),
+        "デバッグ用にヘッダー名は残ること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, b"id=secret-token");
+}
+
+#[test]
+fn encoder_instruction_debug_redacts_header_values() {
+    // 命令が運ぶヘッダー値は文字列としても数値配列としても表示しないこと。
+    let secret = b"Bearer super-secret";
+
+    let instruction = EncoderInstruction::InsertWithNameReference {
+        is_static: true,
+        name_index: 84,
+        value: secret.to_vec(),
+    };
+    let debug = format!("{instruction:?}");
+    assert!(
+        debug.contains("value_len"),
+        "値の長さは表示されること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, secret);
+
+    let instruction = EncoderInstruction::InsertWithLiteralName {
+        name: b"authorization".to_vec(),
+        value: secret.to_vec(),
+    };
+    let debug = format!("{instruction:?}");
+    assert!(
+        debug.contains("authorization"),
+        "デバッグ用にヘッダー名は残ること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, secret);
+}
+
+#[test]
+fn encoder_stream_debug_redacts_pending_header_values() {
+    // エンコーダーストリームの送信バッファに積まれたヘッダー値は表示しないこと。
+    let secret = b"Bearer super-secret";
+    let mut stream = EncoderStream::new();
+    stream.set_max_table_capacity(4096);
+    stream
+        .encode_insert_with_literal_name(b"authorization", secret)
+        .expect("テスト用命令のエンコードに成功すること");
+
+    let debug = format!("{stream:?}");
+    assert!(
+        debug.contains("pending_len"),
+        "送信バッファ長は表示されること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, secret);
+}
+
+#[test]
+fn encoder_stream_receiver_debug_redacts_buffered_header_values() {
+    // 受信バッファに保持したピアの命令に含まれるヘッダー値と名前は
+    // 生データとして表示しないこと。
+    let secret = b"Bearer super-secret";
+    let mut data = vec![0x4d];
+    data.extend_from_slice(b"authorization");
+    data.push(secret.len() as u8);
+    data.extend_from_slice(secret);
+
+    let mut receiver = EncoderStreamReceiver::new();
+    receiver.set_max_table_capacity(4096);
+    receiver
+        .receive(&data)
+        .expect("テスト用の受信データが上限内であること");
+
+    let debug = format!("{receiver:?}");
+    assert!(
+        debug.contains("buffered_len"),
+        "受信バッファ長は表示されること: {debug}"
+    );
+    assert_debug_redacts_value(&debug, secret);
+    assert!(
+        !debug.contains("authorization"),
+        "受信バッファの生データは表示しないこと: {debug}"
     );
 }

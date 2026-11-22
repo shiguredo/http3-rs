@@ -8451,6 +8451,34 @@ mod tests {
     // QPACK 受信バッファ上限 (QP-SEC-03)
     // -------------------------------------------------------------------------
 
+    /// `Connection` の Debug 出力に QPACK 動的テーブルの生値が現れないこと。
+    /// `Connection` は `DynamicDecoder` を保持するため、その Debug 実装も
+    /// 値の秘匿に追従している必要がある。
+    #[test]
+    fn test_connection_debug_redacts_qpack_dynamic_table_values() {
+        let mut conn = Connection::server(Settings::default());
+        conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
+        conn.qpack_dynamic_decoder.set_table_capacity(1024);
+        let secret = b"Bearer super-secret";
+        conn.qpack_dynamic_decoder
+            .insert(b"authorization".to_vec(), secret.to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        let debug = format!("{conn:?}");
+        assert!(
+            !debug.contains("Bearer super-secret"),
+            "動的テーブルの値が文字列として Debug に現れてはならない: {debug}"
+        );
+        assert!(
+            !debug.contains(&format!("{secret:?}")),
+            "動的テーブルの値が数値配列として Debug に現れてはならない: {debug}"
+        );
+        assert!(
+            debug.contains("authorization"),
+            "デバッグ用にヘッダー名は残ること: {debug}"
+        );
+    }
+
     /// 不正なフィールドセクションの QPACK デコード失敗は
     /// `QPACK_DECOMPRESSION_FAILED` の接続エラーとして扱われ、同じストリームへ
     /// DATA を送っても Data イベントが発行されないこと。

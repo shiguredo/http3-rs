@@ -14,12 +14,13 @@
 //! `32 + name.len() + value.len()`
 
 use std::collections::VecDeque;
+use std::fmt;
 
 /// エントリオーバーヘッド (RFC 9204 Section 3.2.1)
 const ENTRY_OVERHEAD: u64 = 32;
 
 /// 動的テーブルエントリ
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DynamicEntry {
     /// ヘッダー名
     pub name: Vec<u8>,
@@ -48,11 +49,24 @@ impl DynamicEntry {
     }
 }
 
+impl fmt::Debug for DynamicEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 値はピアが送ったヘッダーの生データであり、数値配列を含む Debug 出力から
+        // 認証情報やクッキーを復元できる。値は長さだけを表示して伏せる。
+        // 名前は種類の識別に必要なため残し、制御文字によるログ注入を避けるため
+        // ASCII エスケープして表示する。
+        f.debug_struct("DynamicEntry")
+            .field("name", &format_args!("{}", self.name.escape_ascii()))
+            .field("value_len", &self.value.len())
+            .field("absolute_index", &self.absolute_index)
+            .finish()
+    }
+}
+
 /// 動的テーブル (RFC 9204 Section 3.2)
 ///
 /// FIFO 順序でエントリを管理するリングバッファ。
 /// 新しいエントリは先頭に挿入され、古いエントリは末尾から削除される。
-#[derive(Debug)]
 pub struct DynamicTable {
     /// エントリ (VecDeque: 先頭が最新、末尾が最古)
     entries: VecDeque<DynamicEntry>,
@@ -70,6 +84,20 @@ pub struct DynamicTable {
     /// エンコーダーが設定する。未 ack のフィールドセクションから参照されている
     /// エントリの eviction を防ぐ。
     eviction_limit: u64,
+}
+
+impl fmt::Debug for DynamicTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // エントリの値は `DynamicEntry` の Debug 実装で長さだけになる。
+        f.debug_struct("DynamicTable")
+            .field("entries", &self.entries)
+            .field("max_capacity", &self.max_capacity)
+            .field("current_size", &self.current_size)
+            .field("insert_count", &self.insert_count)
+            .field("dropped_count", &self.dropped_count)
+            .field("eviction_limit", &self.eviction_limit)
+            .finish()
+    }
 }
 
 impl Default for DynamicTable {

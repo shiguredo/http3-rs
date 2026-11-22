@@ -8,6 +8,7 @@
 //! - `DynamicEncoder`: 動的テーブルも使用する拡張エンコーダー
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use crate::error::QpackError;
 
@@ -98,7 +99,6 @@ pub fn estimate_encoded_size(headers: &[Header]) -> usize {
 /// 動的テーブル対応 QPACK エンコーダー (RFC 9204)
 ///
 /// 静的テーブルと動的テーブルの両方を使用してヘッダーを圧縮する。
-#[derive(Debug)]
 pub struct DynamicEncoder {
     /// 動的テーブル
     table: DynamicTable,
@@ -120,6 +120,25 @@ pub struct DynamicEncoder {
 impl Default for DynamicEncoder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for DynamicEncoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 動的テーブルのエントリ値は `DynamicTable` の Debug 実装で伏せられる。
+        // それ以外のフィールドは数値・真偽値だけなのでそのまま表示する。
+        f.debug_struct("DynamicEncoder")
+            .field("table", &self.table)
+            .field("use_huffman", &self.use_huffman)
+            .field("max_table_capacity", &self.max_table_capacity)
+            .field("known_received_count", &self.known_received_count)
+            .field(
+                "last_required_insert_count",
+                &self.last_required_insert_count,
+            )
+            .field("peer_max_blocked_streams", &self.peer_max_blocked_streams)
+            .field("unacked_section_rics", &self.unacked_section_rics)
+            .finish()
     }
 }
 
