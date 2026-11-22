@@ -423,6 +423,11 @@ impl DynamicDecoder {
     }
 
     /// 最大テーブル容量を設定
+    ///
+    /// 通信では SETTINGS_QPACK_MAX_TABLE_CAPACITY の受信時に一度だけ設定する
+    /// (RFC 9204 Section 3.2.3)。[`Self::set_table_capacity`] で適用済みの容量より
+    /// 小さい値を設定すると容量不変条件が崩れるため、必ず適用前
+    /// (テーブル容量 0) に呼ぶこと。
     pub fn set_max_table_capacity(&mut self, capacity: u64) {
         self.max_table_capacity = capacity;
     }
