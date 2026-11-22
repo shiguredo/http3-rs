@@ -185,42 +185,6 @@ fn test_empty_path_is_malformed() {
 }
 
 #[test]
-fn test_path_with_cr_is_malformed() {
-    // 疑似ヘッダーの値も field-value であり、CR は許可されない
-    // (RFC 9110 Section 5.5, RFC 9114 Section 10.3)。
-    // 送信側の Header::new は拒否するため、wire 経由でのみ到達する。
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/a\rb"),
-        wire_header(b":authority", b"example.com"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
-fn test_path_with_lf_is_malformed() {
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/a\nb"),
-        wire_header(b":authority", b"example.com"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
-fn test_path_with_nul_is_malformed() {
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/a\0b"),
-        wire_header(b":authority", b"example.com"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
 fn test_path_with_space_is_malformed() {
     // 空白は pchar ではないため path-absolute として不正
     // (RFC 3986 Section 3.3, RFC 9114 Section 4.3.1)
@@ -660,89 +624,12 @@ fn test_te_in_trailer_is_malformed() {
 }
 
 // =========================================================================
-// 0025: field-value の NUL / CR / LF 拒否 (RFC 9114 Section 10.3)
+// field-value の NUL / CR / LF
+//
+// これらは QPACK デコーダーの `Header::try_from_decoded_parts` が構築時に
+// 拒否するため、公開 API 経由で `Header` を作れない。デコード段階での拒否は
+// `tests/test_qpack.rs` で検証する。
 // =========================================================================
-
-#[test]
-fn test_request_field_value_with_nul_is_malformed() {
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/"),
-        wire_header(b":authority", b"example.com"),
-        wire_header(b"x-header", b"val\x00ue"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
-fn test_request_field_value_with_cr_is_malformed() {
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/"),
-        wire_header(b":authority", b"example.com"),
-        wire_header(b"x-header", b"val\x0due"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
-fn test_request_field_value_with_lf_is_malformed() {
-    let headers = vec![
-        wire_header(b":method", b"GET"),
-        wire_header(b":scheme", b"https"),
-        wire_header(b":path", b"/"),
-        wire_header(b":authority", b"example.com"),
-        wire_header(b"x-header", b"val\x0aue"),
-    ];
-    assert!(validate_request_headers(&headers).is_err());
-}
-
-#[test]
-fn test_response_field_value_with_nul_is_malformed() {
-    let headers = vec![
-        wire_header(b":status", b"200"),
-        wire_header(b"x-header", b"val\x00ue"),
-    ];
-    assert!(validate_response_headers(&headers).is_err());
-}
-
-#[test]
-fn test_response_field_value_with_cr_is_malformed() {
-    let headers = vec![
-        wire_header(b":status", b"200"),
-        wire_header(b"x-header", b"val\x0due"),
-    ];
-    assert!(validate_response_headers(&headers).is_err());
-}
-
-#[test]
-fn test_response_field_value_with_lf_is_malformed() {
-    let headers = vec![
-        wire_header(b":status", b"200"),
-        wire_header(b"x-header", b"val\x0aue"),
-    ];
-    assert!(validate_response_headers(&headers).is_err());
-}
-
-#[test]
-fn test_trailer_field_value_with_nul_is_malformed() {
-    let headers = vec![wire_header(b"x-checksum", b"abc\x00def")];
-    assert!(validate_trailer_headers(&headers).is_err());
-}
-
-#[test]
-fn test_trailer_field_value_with_cr_is_malformed() {
-    let headers = vec![wire_header(b"x-checksum", b"abc\x0ddef")];
-    assert!(validate_trailer_headers(&headers).is_err());
-}
-
-#[test]
-fn test_trailer_field_value_with_lf_is_malformed() {
-    let headers = vec![wire_header(b"x-checksum", b"abc\x0adef")];
-    assert!(validate_trailer_headers(&headers).is_err());
-}
 
 // =========================================================================
 // 0027: content-length と DATA フレームの整合性検証 (RFC 9114 Section 4.1.2)

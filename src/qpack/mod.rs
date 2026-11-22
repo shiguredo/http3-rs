@@ -40,6 +40,23 @@ pub mod integer;
 pub mod table;
 pub(crate) mod wire;
 
+/// QPACK エンコーダーストリームの未完命令を保持するバッファの上限 (バイト)
+///
+/// エンコーダーストリームの命令は unframed であり、文字列長を宣言してから
+/// 本体を送る (RFC 9204 Section 4.3)。遠隔ピアが巨大な文字列長を宣言して
+/// 本体を送らない場合、デコーダーの受信バッファが増え続けるため上限を設ける
+/// (RFC 9204 Section 7.4)。上限を超えた場合は
+/// [`QpackError::DecodeFailed`](crate::error::QpackError::DecodeFailed) で拒否する。
+pub const DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE: usize = 16 * 1024 * 1024;
+
+/// QPACK のブロック中ストリームが保持する受信データの上限 (バイト)
+///
+/// RFC 9204 Section 2.2.1 はブロック中のデータをフロー制御ウィンドウに残すことを
+/// 推奨するが、実装が無制限に保持するとメモリ枯渇につながる。接続層はブロック中の
+/// ストリームの受信バッファがこの値を超えたら接続エラー
+/// (`QPACK_DECOMPRESSION_FAILED`) で拒否する (RFC 9204 Section 7.4)。
+pub const DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
 pub use decoder::{DecodeOutput, Decoder, DynamicDecoder};
 pub use decoder_stream::{DecoderInstruction, DecoderStream, DecoderStreamReceiver};
 pub use dynamic_table::{DynamicEntry, DynamicTable};

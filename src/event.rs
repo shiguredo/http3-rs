@@ -430,6 +430,23 @@ mod tests {
             !debug.contains("secret-token"),
             "Authorization の値が Debug 出力に含まれないこと: {debug}"
         );
+
+        // QPACK デコーダー経路では大文字の機密ヘッダー名も到達し得るため、
+        // 大文字小文字を無視して値を伏せること。
+        let event = Event::Header {
+            stream_id: 0,
+            name: b"AUTHORIZATION".to_vec(),
+            value: b"Bearer secret-token".to_vec(),
+        };
+        let debug = format!("{event:?}");
+        assert!(
+            !debug.contains("secret-token"),
+            "大文字 AUTHORIZATION の値が Debug 出力に含まれないこと: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "大文字 AUTHORIZATION の値が伏せられていること: {debug}"
+        );
     }
 
     #[test]

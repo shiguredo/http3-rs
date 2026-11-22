@@ -248,7 +248,10 @@ impl DynamicTable {
         }
 
         // entries は先頭が最新 (insert_count - 1)、末尾が最古 (dropped_count)
-        let offset = (self.insert_count - 1 - absolute_index) as usize;
+        //
+        // 32 bit 環境では差分が `usize` に収まらない場合があるため、
+        // `as usize` で切り詰めずに変換を検査する。
+        let offset = usize::try_from(self.insert_count - 1 - absolute_index).ok()?;
         self.entries.get(offset)
     }
 
@@ -256,7 +259,10 @@ impl DynamicTable {
     ///
     /// 相対インデックス 0 は最新エントリを指す。
     pub fn get_by_relative_index_encoder(&self, relative_index: u64) -> Option<&DynamicEntry> {
-        self.entries.get(relative_index as usize)
+        // 32 bit 環境で `relative_index as usize` が切り詰められ、巨大な
+        // 相対インデックスが最新エントリとして受理されるのを防ぐ。
+        let relative_index = usize::try_from(relative_index).ok()?;
+        self.entries.get(relative_index)
     }
 
     /// フィールドライン表現での相対インデックスでエントリを取得 (RFC 9204 Section 3.2.5)

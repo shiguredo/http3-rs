@@ -50,8 +50,9 @@ fn encoded_integer_len(value: u64, prefix_bits: u8) -> usize {
 ///
 /// ハフマン符号化は生データより短くなる場合にのみ使われるため
 /// (`wire::encode_string_with_prefix`)、非ハフマン時の長さが上限になる。
+/// 32 bit 環境での桁あふれを避けるため、加算は飽和させる。
 fn encoded_string_len(data_len: usize, prefix_bits: u8) -> usize {
-    encoded_integer_len(data_len as u64, prefix_bits) + data_len
+    encoded_integer_len(data_len as u64, prefix_bits).saturating_add(data_len)
 }
 
 /// ヘッダーリストを静的テーブルのみでエンコードした場合のワイヤサイズを返す
@@ -66,24 +67,28 @@ fn encoded_string_len(data_len: usize, prefix_bits: u8) -> usize {
 /// (`Connection::encode_qpack_headers` を参照)。
 pub fn estimate_encoded_size(headers: &[Header]) -> usize {
     // Required Insert Count (1 バイト) + Delta Base (1 バイト)
-    let mut size = 2;
+    let mut size = 2usize;
 
     for header in headers {
         let (exact_match, name_match) = find_static_entry(header.name(), header.value());
 
+        // 32 bit 環境ではヘッダーの合計が `usize` を超え得るため、
+        // 加算は飽和させ、桁あふれした場合は `usize::MAX` を返す。
         if let Some(index) = exact_match {
             // Indexed Field Line (静的テーブル): 1T + 6 ビットプレフィックスのインデックス
-            size += encoded_integer_len(index as u64, 6);
+            size = size.saturating_add(encoded_integer_len(index as u64, 6));
         } else if let Some(index) = name_match {
             // Literal with Name Reference: 01NT + 4 ビットプレフィックスのインデックスと、
             // 7 ビットプレフィックスの値文字列
-            size += encoded_integer_len(index as u64, 4);
-            size += encoded_string_len(header.value().len(), 7);
+            size = size
+                .saturating_add(encoded_integer_len(index as u64, 4))
+                .saturating_add(encoded_string_len(header.value().len(), 7));
         } else {
             // Literal with Literal Name: 001N + 3 ビットプレフィックスの名前文字列と、
             // 7 ビットプレフィックスの値文字列
-            size += encoded_string_len(header.name().len(), 3);
-            size += encoded_string_len(header.value().len(), 7);
+            size = size
+                .saturating_add(encoded_string_len(header.name().len(), 3))
+                .saturating_add(encoded_string_len(header.value().len(), 7));
         }
     }
 
@@ -417,10 +422,17 @@ impl DynamicEncoder {
     fn encode_header_static_only(&self, buf: &mut [u8], header: &Header) -> Option<usize> {
         let (exact_match, name_match) = find_static_entry(header.name(), header.value());
 
-        if let Some(index) = exact_match {
+        // N=1 (never-indexed) のヘッダーは完全一致でも Indexed Field Line に
+        // 変換しない (RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2)。
+        // 名前参照のリテラル表現 (N=1) で符号化する。
+        if !header.never_indexed()
+            && let Some(index) = exact_match
+        {
             // Indexed Field Line (静的テーブル)
-            self.encode_indexed_field_static(buf, index)
-        } else if let Some(index) = name_match {
+            return self.encode_indexed_field_static(buf, index);
+        }
+
+        if let Some(index) = name_match {
             // Literal with Name Reference (静的テーブル)
             self.encode_literal_with_name_ref_static(
                 buf,
@@ -453,13 +465,22 @@ impl DynamicEncoder {
         let (static_exact, static_name) = find_static_entry(header.name(), header.value());
 
         // 優先順位: 動的完全一致 > 静的完全一致 > 動的名前一致 > 静的名前一致 > リテラル
-        if let Some(abs_index) = dyn_exact {
-            // Indexed Field Line (動的テーブル)
-            self.encode_indexed_field_dynamic(buf, abs_index, base)
-        } else if let Some(index) = static_exact {
-            // Indexed Field Line (静的テーブル)
-            self.encode_indexed_field_static(buf, index)
-        } else if let Some(abs_index) = dyn_name {
+        //
+        // N=1 (never-indexed) のヘッダーは完全一致でも Indexed Field Line に
+        // 変換しない (RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2)。
+        // 名前参照のリテラル表現 (N=1) を使い、値はリテラルとして送る。
+        if !header.never_indexed() {
+            if let Some(abs_index) = dyn_exact {
+                // Indexed Field Line (動的テーブル)
+                return self.encode_indexed_field_dynamic(buf, abs_index, base);
+            }
+            if let Some(index) = static_exact {
+                // Indexed Field Line (静的テーブル)
+                return self.encode_indexed_field_static(buf, index);
+            }
+        }
+
+        if let Some(abs_index) = dyn_name {
             // Literal with Name Reference (動的テーブル)
             self.encode_literal_with_name_ref_dynamic(
                 buf,
@@ -850,6 +871,66 @@ mod tests {
             buf[2], 0x37,
             "N=1 の Literal with Literal Name (0011 0111) であること"
         );
+    }
+
+    #[test]
+    fn never_indexed_ヘッダーは静的な完全一致でも_indexed_field_line_にならない() {
+        // authorization の空値は静的テーブル index 84 の完全一致だが、
+        // N=1 の場合は Indexed Field Line (0xc0 | 84) に変換しないこと
+        // (RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2)。
+        let mut encoder = Encoder::new().use_huffman(false);
+        let headers = vec![
+            Header::new(b"authorization", b"")
+                .expect("test must succeed")
+                .with_never_indexed(true),
+        ];
+        let mut buf = vec![0u8; 64];
+        let len = encoder
+            .encode(&mut buf, &headers, 0)
+            .expect("test must succeed");
+
+        // Required Insert Count = 0、Delta Base = 0、
+        // Literal with Name Reference (N=1, T=1, index 84 = 0x7f 0x45)、値長 0
+        assert_eq!(
+            &buf[..len],
+            &[0x00, 0x00, 0x7f, 0x45, 0x00],
+            "N=1 の完全一致は Indexed Field Line ではなくリテラル表現になること"
+        );
+    }
+
+    #[test]
+    fn never_indexed_ヘッダーは動的な完全一致でも_indexed_field_line_にならない() {
+        // 動的テーブルに完全一致するエントリがあっても、N=1 の場合は
+        // Indexed Field Line (0x80 | relative_index) に変換しないこと。
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        encoder.set_max_table_capacity(4096);
+        encoder
+            .set_table_capacity(1024)
+            .expect("test: capacity within max");
+        encoder.set_peer_max_blocked_streams(100);
+        encoder.insert(b"authorization".to_vec(), b"Bearer super-secret".to_vec());
+
+        let headers = vec![
+            Header::new(b"authorization", b"Bearer super-secret")
+                .expect("test must succeed")
+                .with_never_indexed(true),
+        ];
+        let mut buf = vec![0u8; 64];
+        let len = encoder
+            .encode(&mut buf, &headers, 0)
+            .expect("test must succeed");
+
+        // Required Insert Count = 1 (エンコード値 2)、Delta Base = 0、
+        // Literal with Name Reference (N=1, T=0, relative index 0 = 0x60)、
+        // 値長 19 (0x13)
+        assert_eq!(buf[0], 0x02, "Required Insert Count が 1 であること");
+        assert_eq!(buf[1], 0x00, "Delta Base が 0 であること");
+        assert_eq!(
+            buf[2], 0x60,
+            "N=1 の Literal with Name Reference (0110 xxxx) であること"
+        );
+        assert_eq!(buf[3], 0x13, "値長が 19 であること");
+        assert_eq!(&buf[4..len], b"Bearer super-secret");
     }
 
     #[test]

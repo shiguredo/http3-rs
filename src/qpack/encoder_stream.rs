@@ -11,10 +11,12 @@
 
 use crate::error::QpackError;
 
+use super::DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE;
 use super::dynamic_table::DynamicTable;
 use super::huffman;
 use super::integer;
-use super::table::STATIC_TABLE;
+use super::table::get_static_entry_u64;
+use super::wire::try_usize;
 
 /// エンコーダーストリーム命令
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +111,7 @@ impl EncoderStream {
         }
         let prefix = if is_static { 0xc0 } else { 0x80 };
         integer::encode_integer_to_vec(&mut self.send_buffer, name_index, 6, prefix);
-        encode_string(&mut self.send_buffer, value);
+        encode_string(&mut self.send_buffer, value)?;
         Ok(())
     }
 
@@ -129,9 +131,9 @@ impl EncoderStream {
             return Err(QpackError::DynamicTableDisabled);
         }
         // Name string with 5-bit prefix, 0x40 base
-        encode_string_with_prefix(&mut self.send_buffer, name, 5, 0x40);
+        encode_string_with_prefix(&mut self.send_buffer, name, 5, 0x40)?;
         // Value string with 7-bit prefix
-        encode_string(&mut self.send_buffer, value);
+        encode_string(&mut self.send_buffer, value)?;
         Ok(())
     }
 
@@ -179,6 +181,11 @@ pub struct EncoderStreamReceiver {
     recv_buffer: Vec<u8>,
     /// 最大テーブル容量 (ローカルの SETTINGS)
     max_table_capacity: u64,
+    /// 受信バッファの上限 (バイト)
+    ///
+    /// 未完命令を無制限に保持しないための実装上限。既定値は
+    /// [`DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE`]。
+    max_buffer_size: usize,
 }
 
 impl Default for EncoderStreamReceiver {
@@ -193,6 +200,7 @@ impl EncoderStreamReceiver {
         Self {
             recv_buffer: Vec::new(),
             max_table_capacity: 0,
+            max_buffer_size: DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE,
         }
     }
 
@@ -201,9 +209,37 @@ impl EncoderStreamReceiver {
         self.max_table_capacity = capacity;
     }
 
+    /// 受信バッファの上限 (バイト) を設定
+    ///
+    /// 既定値は [`DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE`]。
+    /// 設定は以後の [`Self::receive`] に適用される。
+    pub fn set_max_buffer_size(&mut self, size: usize) {
+        self.max_buffer_size = size;
+    }
+
+    /// 受信バッファの上限 (バイト) を取得
+    pub fn max_buffer_size(&self) -> usize {
+        self.max_buffer_size
+    }
+
     /// データを受信
-    pub fn receive(&mut self, data: &[u8]) {
+    ///
+    /// # エラー
+    ///
+    /// 未処理の受信バッファが上限 ([`Self::max_buffer_size`]) を超える場合は
+    /// [`QpackError::DecodeFailed`] を返す。呼び出し側は追加データをバッファへ
+    /// 追記せず、読み取りを停止すること (RFC 9204 Section 7.4)。
+    pub fn receive(&mut self, data: &[u8]) -> Result<(), QpackError> {
+        let new_len = self
+            .recv_buffer
+            .len()
+            .checked_add(data.len())
+            .ok_or(QpackError::DecodeFailed)?;
+        if new_len > self.max_buffer_size {
+            return Err(QpackError::DecodeFailed);
+        }
         self.recv_buffer.extend_from_slice(data);
+        Ok(())
     }
 
     /// 命令をデコードして動的テーブルを更新
@@ -276,8 +312,9 @@ impl EncoderStreamReceiver {
 
         // テーブル参照・テーブル操作を先に行い、成功後に drain
         let name = if is_static {
-            STATIC_TABLE
-                .get(name_index as usize)
+            // `usize` への変換を検査し、32 bit 環境で巨大インデックスを
+            // 切り詰めて受理しないようにする。
+            get_static_entry_u64(name_index)
                 .ok_or(QpackError::InvalidIndex(name_index))?
                 .name()
                 .to_vec()
@@ -362,8 +399,8 @@ impl EncoderStreamReceiver {
 // ヘルパー関数
 
 /// 文字列をエンコード (7-bit prefix)
-fn encode_string(buf: &mut Vec<u8>, data: &[u8]) {
-    encode_string_with_prefix(buf, data, 7, 0x00);
+fn encode_string(buf: &mut Vec<u8>, data: &[u8]) -> Result<(), QpackError> {
+    encode_string_with_prefix(buf, data, 7, 0x00)
 }
 
 /// 文字列をエンコード (指定 prefix)
@@ -372,21 +409,31 @@ fn encode_string(buf: &mut Vec<u8>, data: &[u8]) {
 /// - 7-bit prefix: H は bit 7 (0x80)
 /// - 6-bit prefix: H は bit 6 (0x40)
 /// - 5-bit prefix: H は bit 5 (0x20)
-fn encode_string_with_prefix(buf: &mut Vec<u8>, data: &[u8], prefix_bits: u8, base: u8) {
+fn encode_string_with_prefix(
+    buf: &mut Vec<u8>,
+    data: &[u8],
+    prefix_bits: u8,
+    base: u8,
+) -> Result<(), QpackError> {
     let huffman_len = huffman::encoded_len(data);
     if huffman_len < data.len() {
         // ハフマン符号化を使用
         // H ビットは prefix ビットの直上
         let huffman_flag = 1u8 << prefix_bits;
         integer::encode_integer_to_vec(buf, huffman_len as u64, prefix_bits, base | huffman_flag);
+        // 32 bit 環境ではバッファ長とハフマン長の加算が桁あふれし得るため検査する。
         let start = buf.len();
-        buf.resize(start + huffman_len, 0);
-        huffman::encode(&mut buf[start..], data);
+        let end = start
+            .checked_add(huffman_len)
+            .ok_or(QpackError::DecodeFailed)?;
+        buf.resize(end, 0);
+        huffman::encode(&mut buf[start..], data).ok_or(QpackError::DecodeFailed)?;
     } else {
         // リテラル
         integer::encode_integer_to_vec(buf, data.len() as u64, prefix_bits, base);
         buf.extend_from_slice(data);
     }
+    Ok(())
 }
 
 /// 文字列をデコード (7-bit prefix)
@@ -410,7 +457,12 @@ fn decode_string_with_prefix(data: &[u8], prefix_bits: u8) -> Result<(Vec<u8>, u
     let is_huffman = (data[0] & huffman_flag) != 0;
     let (length, prefix_len) = integer::decode_integer(data, prefix_bits)?;
 
-    let total_len = prefix_len + length as usize;
+    // 32 bit 環境では `length as usize` の切り詰めと prefix_len との加算の
+    // wrap が起きるため、変換と加算を検査する。
+    let length = try_usize(length).ok_or(QpackError::DecodeFailed)?;
+    let total_len = prefix_len
+        .checked_add(length)
+        .ok_or(QpackError::DecodeFailed)?;
     if data.len() < total_len {
         return Err(QpackError::BufferTooShort);
     }
@@ -532,7 +584,9 @@ mod tests {
         // "www.example.com"
         let mut data = vec![0xc0, 0x0f];
         data.extend_from_slice(b"www.example.com");
-        receiver.receive(&data);
+        receiver
+            .receive(&data)
+            .expect("テスト用の受信データが上限内であること");
 
         let instruction = receiver
             .process(&mut table)

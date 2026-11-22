@@ -7,11 +7,13 @@
 //! を担当する。
 //!
 //! `qpack::header` の `check_header` と意味的に等価な検査ロジックを意図的に重複させている。
-//! decoder 経由の `from_validated_parts_internal` は構築時検査をスキップするため、
+//! decoder 経由の `Header::try_from_decoded_parts` は名前の構築時検査をスキップするため、
 //! wire 上の不正バイト列をここで独立に検査する必要がある。疑似ヘッダーの値も
 //! フィールド値であるため、CR / LF / NUL など field-value として不正な文字は
-//! ここで拒否する (RFC 9110 Section 5.5, RFC 9114 Section 10.3)。
-//! 両者の挙動乖離は PBT (`pbt/tests/prop_validation.rs`) で検出する。
+//! ここでも拒否する (RFC 9110 Section 5.5, RFC 9114 Section 10.3)。
+//! デコーダーは構築時に値を検査するため、この経路の値を含む検査は多層防御で
+//! あり、通常は到達しない。両者の挙動乖離は PBT (`pbt/tests/prop_validation.rs`)
+//! で検出する。
 
 use crate::connection::Role;
 use crate::error::{Error, ErrorCode};

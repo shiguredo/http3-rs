@@ -7,6 +7,16 @@
 use crate::error::QpackError;
 use crate::qpack::{huffman, integer};
 
+/// `u64` の値を `usize` へ安全に変換する
+///
+/// QPACK の長さ・インデックスはワイヤ上では最大 62 bit の `u64` で届く。
+/// 32 bit 環境では `usize` に収まらない値があるため、`as usize` の切り詰めを
+/// 使わず、変換できない場合は `None` を返す。
+#[inline]
+pub(crate) fn try_usize(value: u64) -> Option<usize> {
+    usize::try_from(value).ok()
+}
+
 /// 文字列を指定された prefix bits でエンコード (ハフマン対応)
 ///
 /// `use_huffman` が true かつハフマン符号化が短くなる場合は H ビットを設定して
@@ -27,17 +37,18 @@ pub(crate) fn encode_string_with_prefix(
             let offset =
                 integer::encode_integer(buf, huffman_len as u64, prefix_bits, prefix | h_bit)?;
             huffman::encode_with_len(&mut buf[offset..], data, huffman_len)?;
-            return Some(offset + huffman_len);
+            return offset.checked_add(huffman_len);
         }
     }
 
     // リテラル文字列 (H=0)
     let offset = integer::encode_integer(buf, data.len() as u64, prefix_bits, prefix)?;
-    if buf.len() < offset + data.len() {
+    let total_len = offset.checked_add(data.len())?;
+    if buf.len() < total_len {
         return None;
     }
-    buf[offset..offset + data.len()].copy_from_slice(data);
-    Some(offset + data.len())
+    buf[offset..total_len].copy_from_slice(data);
+    Some(total_len)
 }
 
 /// 文字列を 7-bit prefix でエンコード (ハフマン対応)
@@ -49,16 +60,17 @@ pub(crate) fn encode_string(buf: &mut [u8], data: &[u8], use_huffman: bool) -> O
         if huffman_len < data.len() {
             let offset = integer::encode_integer(buf, huffman_len as u64, 7, 0x80)?;
             huffman::encode_with_len(&mut buf[offset..], data, huffman_len)?;
-            return Some(offset + huffman_len);
+            return offset.checked_add(huffman_len);
         }
     }
 
     let offset = integer::encode_integer(buf, data.len() as u64, 7, 0x00)?;
-    if buf.len() < offset + data.len() {
+    let total_len = offset.checked_add(data.len())?;
+    if buf.len() < total_len {
         return None;
     }
-    buf[offset..offset + data.len()].copy_from_slice(data);
-    Some(offset + data.len())
+    buf[offset..total_len].copy_from_slice(data);
+    Some(total_len)
 }
 
 /// 文字列をデコード (7-bit prefix, ハフマン対応)
@@ -70,7 +82,12 @@ pub(crate) fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), QpackError>
     let is_huffman = (data[0] & 0x80) != 0;
     let (length, prefix_len) = integer::decode_integer(data, 7)?;
 
-    let total_len = prefix_len + length as usize;
+    // 32 bit 環境では `length as usize` が切り詰められ、prefix_len との加算が
+    // wrap してスライスの範囲外アクセスになる。変換と加算を検査する。
+    let length = try_usize(length).ok_or(QpackError::DecodeFailed)?;
+    let total_len = prefix_len
+        .checked_add(length)
+        .ok_or(QpackError::DecodeFailed)?;
     if data.len() < total_len {
         return Err(QpackError::BufferTooShort);
     }

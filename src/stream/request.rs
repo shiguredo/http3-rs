@@ -6,6 +6,7 @@ use crate::connection::Role;
 use crate::error::{Error, ErrorCode};
 use crate::frame::{self, DataPayload, Frame, HeadersPayload};
 use crate::limits::DEFAULT_MAX_RECEIVED_BODY_SIZE;
+use crate::qpack::DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES;
 use crate::qpack::Header;
 use crate::webtransport::stream::is_wt_stream_frame_type;
 
@@ -91,6 +92,13 @@ pub struct RequestStream {
     ///
     /// HEADERS/Trailers フレームのペイロード。ブロック解除時にデコードする。
     qpack_blocked_header: Option<(Vec<u8>, bool)>,
+    /// QPACK ブロック中に保持する受信データの上限 (バイト)
+    ///
+    /// ブロック中はフレーム解析を停止するため、受信データは `recv_buf` に
+    /// 溜まり続ける。接続層はこの上限を超えたら接続エラーにする
+    /// (RFC 9204 Section 7.4)。既定値は
+    /// [`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`]。
+    max_qpack_blocked_bytes: usize,
     /// WebTransport CONNECT ストリームかどうか
     ///
     /// WT CONNECT ストリームの DATA は Capsule データであり、`recv_body` に
@@ -132,6 +140,7 @@ impl RequestStream {
             qpack_blocked: false,
             qpack_ricnt: 0,
             qpack_blocked_header: None,
+            max_qpack_blocked_bytes: DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
             is_wt_connect: false,
             role,
             first_frame_processed: false,
@@ -590,6 +599,31 @@ impl RequestStream {
     /// QPACK ブロック中かどうかを取得する
     pub fn is_qpack_blocked(&self) -> bool {
         self.qpack_blocked
+    }
+
+    /// QPACK ブロック中に保持している受信データのバイト数を取得する
+    ///
+    /// ブロック解除待ちのエンコード済みヘッダーと、フレーム解析を停止して
+    /// `recv_buf` に残っているデータの合計を返す。
+    pub fn qpack_blocked_buffer_len(&self) -> usize {
+        let blocked_header_len = self
+            .qpack_blocked_header
+            .as_ref()
+            .map_or(0, |(encoded, _)| encoded.len());
+        blocked_header_len.saturating_add(self.recv_buf.pending_len())
+    }
+
+    /// QPACK ブロック中に保持する受信データの上限 (バイト) を取得する
+    pub fn max_qpack_blocked_bytes(&self) -> usize {
+        self.max_qpack_blocked_bytes
+    }
+
+    /// QPACK ブロック中に保持する受信データの上限 (バイト) を設定する
+    ///
+    /// 既定値は [`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`]。`Connection` は
+    /// この上限を超えたストリームを接続エラーにする。
+    pub fn set_max_qpack_blocked_bytes(&mut self, size: usize) {
+        self.max_qpack_blocked_bytes = size;
     }
 
     /// QPACK ブロック状態を設定する

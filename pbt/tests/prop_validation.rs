@@ -476,7 +476,16 @@ fn prop_protocol_check_consistency() -> noprop::TestResult {
     let mut runner = noprop::Runner::new(seed);
     runner.run(256, |ctx| {
         let len = noprop::sample_usize_in(ctx, 0..=32);
-        let value = noprop::sample_bytes_vec(ctx, len);
+        // NUL / CR / LF は QPACK デコーダーが構築時に拒否するため、wire 模擬で
+        // Header を作れない。field-value として有効なバイトに置き換えて、
+        // `Header::new` と validation の判定が比較できる入力だけを生成する。
+        let value: Vec<u8> = noprop::sample_bytes_vec(ctx, len)
+            .into_iter()
+            .map(|byte| match byte {
+                0x00 | 0x0a | 0x0d => b'x',
+                other => other,
+            })
+            .collect();
         let build_ok = Header::new(b":protocol", &value).is_ok();
 
         // wire 模擬で Header を組み立て、validation 側の判定だけを取り出す

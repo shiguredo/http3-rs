@@ -1046,12 +1046,30 @@ static HUFFMAN_TABLE: [HuffmanSym; 257] = [
 ];
 
 /// ハフマンエンコード後の長さを計算
+///
+/// ビット長の合計は `u64` で計算する。32 bit 環境では入力が約 137 MiB を
+/// 超えると `usize` のビット長合計が桁あふれするため、`checked_add` で検査し、
+/// 結果が `usize` に収まらない場合は `usize::MAX` を返す。
+///
+/// `usize::MAX` は「この入力はこのプラットフォームではハフマン符号化できない」
+/// ことを意味する。呼び出し側は生データ長との比較 (`huffman_len < data.len()`)
+/// でハフマン符号化を使わない判断をするため、その比較は必ず偽になる。
 pub fn encoded_len(data: &[u8]) -> usize {
-    let bits: usize = data
-        .iter()
-        .map(|&b| HUFFMAN_TABLE[b as usize].bits as usize)
-        .sum();
-    bits.div_ceil(8)
+    let mut bits: u64 = 0;
+    for &byte in data {
+        // 符号長は最大 30 bit。u64 でも合計が桁あふれし得るため検査する。
+        let Some(total_bits) = bits.checked_add(HUFFMAN_TABLE[byte as usize].bits as u64) else {
+            return usize::MAX;
+        };
+        bits = total_bits;
+    }
+    let Some(bytes) = bits.checked_add(7).map(|bits| bits / 8) else {
+        return usize::MAX;
+    };
+    match usize::try_from(bytes) {
+        Ok(bytes) => bytes,
+        Err(_) => usize::MAX,
+    }
 }
 
 /// ハフマンエンコード

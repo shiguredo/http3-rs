@@ -1,6 +1,11 @@
 //! QPACK ヘッダーフィールド (RFC 9114 Section 4.2 / RFC 9110 Section 5)
 //!
-//! `Header` は不正な値を持てない構築時検査型として実装されている。
+//! `Header::new` / `Header::from_static` は構文検査つきで `Header` を構築する。
+//! 一方、QPACK デコーダー経路は wire 上のバイト列から
+//! [`Header::try_from_decoded_parts`] で構築するため、名前の構文検査
+//! (大文字・空名・未知の疑似ヘッダーなど) は接続層の `validation` が別途行う。
+//! デコード経路でもフィールド値の NUL / CR / LF はヘッダー注入・ログ注入の
+//! 原因になるため、このモジュールで拒否する。
 //!
 //! # 二段の構築 API
 //!
@@ -556,16 +561,31 @@ impl Header {
         }
     }
 
-    /// 同 crate 内 (decoder / validation など) で検査をスキップして構築する
-    pub(crate) fn from_validated_parts_internal(
+    /// デコード済みの名前・値から `Header` を構築する
+    ///
+    /// QPACK デコーダーが wire 上のバイト列から構築するときに使う。名前の構文検査
+    /// (大文字・空名・未知の疑似ヘッダーなど) とヘッダーリスト全体の検証は
+    /// 接続層の `validation` に任せるが、フィールド値の NUL / CR / LF だけは
+    /// ログ注入・ヘッダー注入を防ぐためここで拒否する
+    /// (RFC 9110 Section 5.5, RFC 9114 Section 10.3)。
+    pub(crate) fn try_from_decoded_parts(
         name: Cow<'static, [u8]>,
         value: Cow<'static, [u8]>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, HeaderError> {
+        if let Some(&byte) = value
+            .iter()
+            .find(|&&byte| matches!(byte, 0x00 | 0x0d | 0x0a))
+        {
+            return Err(HeaderError::InvalidFieldValueByte {
+                name: name.into_owned(),
+                byte,
+            });
+        }
+        Ok(Self {
             name,
             value,
             never_indexed: false,
-        }
+        })
     }
 
     /// ヘッダー名を取得
@@ -629,9 +649,14 @@ const SENSITIVE_HEADER_NAMES: &[&[u8]] = &[
 
 /// ヘッダー名が機密ヘッダーかどうかを判定する
 ///
+/// QPACK デコーダー経路の `Header` は名前の構文検査を迂回するため、
+/// `Authorization` のような大文字名も `Debug` に到達し得る。大文字小文字を
+/// ASCII の範囲で無視して比較し、検証を迂回した `Header` でも値を伏せる。
 /// `Event::Header` の `Debug` 実装からも参照するため crate 内に公開する。
 pub(crate) fn is_sensitive_header_name(name: &[u8]) -> bool {
-    SENSITIVE_HEADER_NAMES.contains(&name)
+    SENSITIVE_HEADER_NAMES
+        .iter()
+        .any(|sensitive| sensitive.eq_ignore_ascii_case(name))
 }
 
 impl core::fmt::Debug for Header {
@@ -782,18 +807,40 @@ mod tests {
     }
 
     #[test]
-    fn test_from_validated_parts_internal_skips_validation() {
-        // デコーダー経路が検査をスキップして不正データを Header に注入できること。
+    fn test_try_from_decoded_parts_skips_name_validation() {
+        // デコーダー経路は名前の構文検査をスキップするが、値の制御文字検査は行う。
         // 通常 API (`Header::new`) では大文字名で reject されることもあわせて確認。
-        let h = Header::from_validated_parts_internal(
-            Cow::Borrowed(b"Host"),
-            Cow::Borrowed(b"example"),
-        );
+        let h = Header::try_from_decoded_parts(Cow::Borrowed(b"Host"), Cow::Borrowed(b"example"))
+            .expect("デコード経路の構築に成功すること");
         assert_eq!(h.name(), b"Host");
         assert!(matches!(
             Header::new(h.name(), h.value()),
             Err(HeaderError::UppercaseFieldName { .. })
         ));
+    }
+
+    #[test]
+    fn test_try_from_decoded_parts_rejects_control_characters_in_value() {
+        // デコード経路でも NUL / CR / LF を含む値は拒否すること
+        // (ログ注入・ヘッダー注入対策)。
+        for (value, expected_byte) in [
+            (b"v\0v".as_slice(), 0x00),
+            (b"v\rv".as_slice(), 0x0d),
+            (b"v\nv".as_slice(), 0x0a),
+        ] {
+            let result = Header::try_from_decoded_parts(
+                Cow::Borrowed(b"x-test"),
+                Cow::Owned(value.to_vec()),
+            );
+            assert_eq!(
+                result,
+                Err(HeaderError::InvalidFieldValueByte {
+                    name: b"x-test".to_vec(),
+                    byte: expected_byte,
+                }),
+                "制御文字 0x{expected_byte:02x} を含む値は拒否されること"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -828,6 +875,37 @@ mod tests {
             assert!(
                 out.contains(&format!("\"{}\"", String::from_utf8_lossy(name))),
                 "機密ヘッダー名は Debug に表示されるべき: name={}, out={out}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+
+    #[test]
+    fn test_debug_redacts_sensitive_header_values_case_insensitively() {
+        // QPACK デコーダー経路では名前の構文検査が行われず、大文字の機密ヘッダー
+        // 名も `Header` に到達する。Debug は大文字小文字を無視して値を伏せること。
+        let cases: &[&[u8]] = &[
+            b"Authorization",
+            b"AUTHORIZATION",
+            b"Cookie",
+            b"Set-Cookie",
+            b"Proxy-Authorization",
+        ];
+        for name in cases {
+            let h = Header::try_from_decoded_parts(
+                Cow::Owned(name.to_vec()),
+                Cow::Borrowed(b"super-secret-value"),
+            )
+            .expect("デコード経路の構築に成功すること");
+            let out = format!("{h:?}");
+            assert!(
+                out.contains("<redacted>"),
+                "大文字小文字違いの機密ヘッダーも redacted 表示されるべき: name={}, out={out}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(
+                !out.contains("super-secret-value"),
+                "大文字小文字違いの機密ヘッダーの生値が Debug に現れてはならない: name={}, out={out}",
                 String::from_utf8_lossy(name)
             );
         }

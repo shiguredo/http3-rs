@@ -277,6 +277,11 @@ impl RecvBuffer {
         &self.data[self.consumed..]
     }
 
+    /// 未消費の受信データのバイト数を取得
+    pub fn pending_len(&self) -> usize {
+        self.data.len() - self.consumed
+    }
+
     /// データを消費
     pub fn consume(&mut self, len: usize) {
         self.consumed += len;

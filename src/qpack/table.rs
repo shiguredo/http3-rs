@@ -226,6 +226,17 @@ pub fn get_static_entry(index: usize) -> Option<&'static Header> {
     STATIC_TABLE.get(index)
 }
 
+/// `u64` のインデックスから静的テーブルエントリを取得する
+///
+/// 32 bit 環境では `u64` を `usize` へ変換すると巨大なインデックスが
+/// 切り詰められ、別のエントリとして受理される。範囲検査を `u64` のまま行い、
+/// `usize` に収まる場合だけ変換する。
+#[inline]
+pub(crate) fn get_static_entry_u64(index: u64) -> Option<&'static Header> {
+    let index = usize::try_from(index).ok()?;
+    get_static_entry(index)
+}
+
 /// 名前の辞書順に並べた静的テーブルのインデックス
 ///
 /// `find_static_entry` の二分探索に使う。同じ名前のエントリは元のインデックス

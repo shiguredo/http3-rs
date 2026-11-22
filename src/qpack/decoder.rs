@@ -14,7 +14,8 @@ use crate::error::QpackError;
 use super::dynamic_table::DynamicTable;
 use super::header::Header;
 use super::integer;
-use super::table::{STATIC_TABLE_LEN, get_static_entry};
+use super::table::get_static_entry_u64;
+use super::wire::try_usize;
 
 /// QPACK 動的デコードの結果 (RFC 9204 Section 2.1.2)
 #[derive(Debug)]
@@ -25,12 +26,33 @@ pub enum DecodeOutput {
     Blocked,
 }
 
-/// QPACK デコード由来のバイト列から検査をスキップして `Header` を構築する
+/// QPACK デコード由来のバイト列から `Header` を構築する
 ///
-/// デコード経路は wire 上のバイト列から構築する。受信側の検証は
-/// `validation` モジュールで別途実施するため、ここでは構築時検査をスキップする。
-fn header_from_decoded(name: Vec<u8>, value: Vec<u8>) -> Header {
-    Header::from_validated_parts_internal(Cow::Owned(name), Cow::Owned(value))
+/// デコード経路は wire 上のバイト列から構築する。名前の構文検査と HTTP/3 の
+/// 文脈検証は `validation` モジュールで別途実施するため、ここでは名前の検査を
+/// スキップする。ただしフィールド値の NUL / CR / LF は拒否する
+/// (`Header::try_from_decoded_parts` を参照)。
+fn header_from_decoded(
+    name: Vec<u8>,
+    value: Vec<u8>,
+    never_indexed: bool,
+) -> Result<Header, QpackError> {
+    Header::try_from_decoded_parts(Cow::Owned(name), Cow::Owned(value))
+        .map(|header| header.with_never_indexed(never_indexed))
+        .map_err(|_| QpackError::DecodeFailed)
+}
+
+/// フィールドセクションサイズの計算に使う 1 フィールド分のサイズ
+///
+/// RFC 9114 Section 4.2.2 の `name.len() + value.len() + 32`。32 bit 環境でも
+/// `usize` の加算が桁あふれしないよう `u64` で計算する。
+fn header_size(header: &Header) -> u64 {
+    let name_len = header.name().len() as u64;
+    let value_len = header.value().len() as u64;
+    name_len
+        .checked_add(value_len)
+        .and_then(|size| size.checked_add(32))
+        .unwrap_or(u64::MAX)
 }
 
 /// QPACK デコーダー
@@ -55,6 +77,16 @@ impl Decoder {
     }
 
     /// エンコードされたフィールドセクションをデコード
+    ///
+    /// 戻り値は QPACK の構文検査 (NUL / CR / LF を含む値の拒否を含む) を通過した
+    /// `Header` だが、HTTP/3 の文脈検証は行わない。N ビット (never-indexed) は
+    /// `Header::never_indexed` に保持する。具体的には、大文字を含む
+    /// フィールド名、空のフィールド名、未知の疑似ヘッダー、疑似ヘッダーの順序・
+    /// 重複、接続固有フィールド、`content-length` と DATA の整合性などは検証しない。
+    ///
+    /// 接続層 (`Connection`) は受信ヘッダーを `validation::validate_headers` で
+    /// 検証する。この API を単独で使う場合は、戻り値をそのままログ出力・転送せず、
+    /// 呼び出し側で文脈に応じた `validation` モジュールの検証を行うこと。
     pub fn decode(&self, data: &[u8]) -> Result<Vec<Header>, QpackError> {
         if data.len() < 2 {
             return Err(QpackError::BufferTooShort);
@@ -85,7 +117,9 @@ impl Decoder {
         while offset < data.len() {
             let (header, consumed) = self.decode_header(&data[offset..])?;
 
-            total_size += (header.name().len() + header.value().len() + 32) as u64;
+            total_size = total_size
+                .checked_add(header_size(&header))
+                .ok_or(QpackError::DecodeFailed)?;
             if total_size > self.max_field_section_size {
                 return Err(QpackError::DecodeFailed);
             }
@@ -138,11 +172,7 @@ impl Decoder {
 
         let (index, consumed) = integer::decode_integer(data, 6)?;
 
-        if index as usize >= STATIC_TABLE_LEN {
-            return Err(QpackError::InvalidIndex(index));
-        }
-
-        let entry = get_static_entry(index as usize).ok_or(QpackError::InvalidIndex(index))?;
+        let entry = get_static_entry_u64(index).ok_or(QpackError::InvalidIndex(index))?;
 
         Ok((entry.clone(), consumed))
     }
@@ -152,6 +182,8 @@ impl Decoder {
     /// Format: 01NTNNNN
     fn decode_literal_with_name_ref(&self, data: &[u8]) -> Result<(Header, usize), QpackError> {
         let is_static = (data[0] & 0x10) != 0;
+        // N ビット (never-indexed) は 0x20 (RFC 9204 Section 4.5.4)
+        let never_indexed = (data[0] & 0x20) != 0;
 
         if !is_static {
             // 動的テーブルは未サポート
@@ -164,18 +196,14 @@ impl Decoder {
         let (index, index_len) = integer::decode_integer(data, 4)?;
         offset += index_len;
 
-        if index as usize >= STATIC_TABLE_LEN {
-            return Err(QpackError::InvalidIndex(index));
-        }
-
-        let entry = get_static_entry(index as usize).ok_or(QpackError::InvalidIndex(index))?;
+        let entry = get_static_entry_u64(index).ok_or(QpackError::InvalidIndex(index))?;
         let name = entry.name().to_vec();
 
         // Value
         let (value, value_len) = self.decode_string(&data[offset..])?;
         offset += value_len;
 
-        Ok((header_from_decoded(name, value), offset))
+        Ok((header_from_decoded(name, value, never_indexed)?, offset))
     }
 
     /// Literal Field Line with Literal Name をデコード
@@ -184,6 +212,9 @@ impl Decoder {
     fn decode_literal_with_literal_name(&self, data: &[u8]) -> Result<(Header, usize), QpackError> {
         let mut offset = 0;
 
+        // N ビット (never-indexed) は 0x10 (RFC 9204 Section 4.5.6)
+        let never_indexed = (data[0] & 0x10) != 0;
+
         // Skip prefix byte (already validated)
         let (name_len_value, prefix_len) = integer::decode_integer(data, 3)?;
         offset += prefix_len;
@@ -191,15 +222,18 @@ impl Decoder {
         // Decode name
         // Re-read to get huffman flag
         let is_huffman = (data[0] & 0x08) != 0;
+        // 32 bit 環境で巨大な長さが切り詰められて別の名前として受理されないよう、
+        // `usize` への変換を検査する。
+        let name_len = try_usize(name_len_value).ok_or(QpackError::DecodeFailed)?;
         let (name, name_bytes) =
-            self.decode_string_with_len(&data[offset..], name_len_value as usize, is_huffman)?;
+            self.decode_string_with_len(&data[offset..], name_len, is_huffman)?;
         offset += name_bytes;
 
         // Decode value
         let (value, value_len) = self.decode_string(&data[offset..])?;
         offset += value_len;
 
-        Ok((header_from_decoded(name, value), offset))
+        Ok((header_from_decoded(name, value, never_indexed)?, offset))
     }
 
     /// 文字列をデコード
@@ -285,6 +319,13 @@ impl DynamicDecoder {
     ///
     /// Required Insert Count > Insert Count の場合は `DecodeOutput::Blocked` を返す
     /// (RFC 9204 Section 2.1.2)。
+    ///
+    /// 戻り値は QPACK の構文検査 (NUL / CR / LF を含む値の拒否を含む) を通過した
+    /// `Header` だが、HTTP/3 の文脈検証は行わない。N ビット (never-indexed) は
+    /// `Header::never_indexed` に保持する。接続層 (`Connection`) は
+    /// `validation::validate_headers` で検証する。この API を単独で使う場合は、
+    /// 戻り値をそのままログ出力・転送せず、呼び出し側で文脈に応じた
+    /// `validation` モジュールの検証を行うこと。
     pub fn decode(&mut self, data: &[u8]) -> Result<DecodeOutput, QpackError> {
         if data.len() < 2 {
             return Err(QpackError::BufferTooShort);
@@ -335,7 +376,9 @@ impl DynamicDecoder {
             let (header, consumed) =
                 self.decode_header(&data[offset..], base, required_insert_count)?;
 
-            total_size += (header.name().len() + header.value().len() + 32) as u64;
+            total_size = total_size
+                .checked_add(header_size(&header))
+                .ok_or(QpackError::DecodeFailed)?;
             if total_size > self.max_field_section_size {
                 return Err(QpackError::DecodeFailed);
             }
@@ -429,10 +472,8 @@ impl DynamicDecoder {
 
         if is_static {
             // 静的テーブル
-            if index as usize >= STATIC_TABLE_LEN {
-                return Err(QpackError::InvalidIndex(index));
-            }
-            let entry = get_static_entry(index as usize).ok_or(QpackError::InvalidIndex(index))?;
+            let entry = get_static_entry_u64(index).ok_or(QpackError::InvalidIndex(index))?;
+            // Indexed Field Line に N ビットはない (RFC 9204 Section 4.5.2)
             Ok((entry.clone(), consumed))
         } else {
             // 動的テーブル (相対インデックス)
@@ -450,7 +491,8 @@ impl DynamicDecoder {
                 .get_by_relative_index_repr(index, base)
                 .ok_or(QpackError::InvalidIndex(index))?;
             Ok((
-                header_from_decoded(entry.name.clone(), entry.value.clone()),
+                // Indexed Field Line に N ビットはない (RFC 9204 Section 4.5.2, 4.5.3)
+                header_from_decoded(entry.name.clone(), entry.value.clone(), false)?,
                 consumed,
             ))
         }
@@ -483,7 +525,8 @@ impl DynamicDecoder {
             .ok_or(QpackError::InvalidIndex(post_base_index))?;
 
         Ok((
-            header_from_decoded(entry.name.clone(), entry.value.clone()),
+            // Indexed Field Line に N ビットはない (RFC 9204 Section 4.5.2, 4.5.3)
+            header_from_decoded(entry.name.clone(), entry.value.clone(), false)?,
             consumed,
         ))
     }
@@ -498,6 +541,8 @@ impl DynamicDecoder {
         required_insert_count: u64,
     ) -> Result<(Header, usize), QpackError> {
         let is_static = (data[0] & 0x10) != 0;
+        // N ビット (never-indexed) は 0x20 (RFC 9204 Section 4.5.4)
+        let never_indexed = (data[0] & 0x20) != 0;
 
         let mut offset = 0;
 
@@ -506,10 +551,7 @@ impl DynamicDecoder {
         offset += index_len;
 
         let name = if is_static {
-            if index as usize >= STATIC_TABLE_LEN {
-                return Err(QpackError::InvalidIndex(index));
-            }
-            let entry = get_static_entry(index as usize).ok_or(QpackError::InvalidIndex(index))?;
+            let entry = get_static_entry_u64(index).ok_or(QpackError::InvalidIndex(index))?;
             entry.name().to_vec()
         } else {
             // absolute_index = base - index - 1
@@ -532,7 +574,7 @@ impl DynamicDecoder {
         let (value, value_len) = decode_string(&data[offset..])?;
         offset += value_len;
 
-        Ok((header_from_decoded(name, value), offset))
+        Ok((header_from_decoded(name, value, never_indexed)?, offset))
     }
 
     /// Literal Field Line with Post-Base Name Reference をデコード
@@ -545,6 +587,9 @@ impl DynamicDecoder {
         required_insert_count: u64,
     ) -> Result<(Header, usize), QpackError> {
         let mut offset = 0;
+
+        // N ビット (never-indexed) は 0x08 (RFC 9204 Section 4.5.5)
+        let never_indexed = (data[0] & 0x08) != 0;
 
         // Name index (post-base)
         let (post_base_index, index_len) = integer::decode_integer(data, 3)?;
@@ -570,7 +615,7 @@ impl DynamicDecoder {
         let (value, value_len) = decode_string(&data[offset..])?;
         offset += value_len;
 
-        Ok((header_from_decoded(name, value), offset))
+        Ok((header_from_decoded(name, value, never_indexed)?, offset))
     }
 
     /// Literal Field Line with Literal Name をデコード
@@ -579,21 +624,26 @@ impl DynamicDecoder {
     fn decode_literal_with_literal_name(&self, data: &[u8]) -> Result<(Header, usize), QpackError> {
         let mut offset = 0;
 
+        // N ビット (never-indexed) は 0x10 (RFC 9204 Section 4.5.6)
+        let never_indexed = (data[0] & 0x10) != 0;
+
         // Skip prefix byte (already validated)
         let (name_len_value, prefix_len) = integer::decode_integer(data, 3)?;
         offset += prefix_len;
 
         // Decode name
         let is_huffman = (data[0] & 0x08) != 0;
-        let (name, name_bytes) =
-            decode_string_with_len(&data[offset..], name_len_value as usize, is_huffman)?;
+        // 32 bit 環境で巨大な長さが切り詰められて別の名前として受理されないよう、
+        // `usize` への変換を検査する。
+        let name_len = try_usize(name_len_value).ok_or(QpackError::DecodeFailed)?;
+        let (name, name_bytes) = decode_string_with_len(&data[offset..], name_len, is_huffman)?;
         offset += name_bytes;
 
         // Decode value
         let (value, value_len) = decode_string(&data[offset..])?;
         offset += value_len;
 
-        Ok((header_from_decoded(name, value), offset))
+        Ok((header_from_decoded(name, value, never_indexed)?, offset))
     }
 
     /// エントリを動的テーブルに挿入
@@ -827,6 +877,65 @@ mod tests {
 
         // insert_count (0) < required_insert_count (1) なのでブロック
         assert!(matches!(result, DecodeOutput::Blocked));
+    }
+
+    /// N=1 (never-indexed) の Literal Field Line with Name Reference を
+    /// 動的テーブルの名前参照でデコードしても N ビットを保持すること。
+    #[test]
+    fn test_dynamic_decode_preserves_never_indexed_name_ref() {
+        let mut decoder = DynamicDecoder::new();
+        decoder.set_max_table_capacity(4096);
+        decoder.set_table_capacity(1024);
+        decoder.insert(b"x-name".to_vec(), b"table-value".to_vec());
+
+        // Required Insert Count = 1 (エンコード値 2)、Delta Base = 0、
+        // Literal Field Line with Name Reference (N=1, T=0, 動的相対インデックス 0)、
+        // 値長 1、値 "v"。
+        let data = [0x02, 0x00, 0x60, 0x01, b'v'];
+        let DecodeOutput::Decoded(headers) = decoder
+            .decode(&data)
+            .expect("テスト用フィールドセクションのデコードに成功すること")
+        else {
+            panic!("unexpected Blocked");
+        };
+
+        assert_eq!(headers.len(), 1);
+        assert!(
+            headers[0].never_indexed(),
+            "動的名前参照の N=1 が保持されること"
+        );
+        assert_eq!(headers[0].name(), b"x-name");
+        assert_eq!(headers[0].value(), b"v");
+    }
+
+    /// N=1 (never-indexed) の Literal Field Line with Post-Base Name Reference の
+    /// N ビットを保持すること。
+    #[test]
+    fn test_dynamic_decode_preserves_never_indexed_post_base_name_ref() {
+        let mut decoder = DynamicDecoder::new();
+        decoder.set_max_table_capacity(4096);
+        decoder.set_table_capacity(1024);
+        decoder.insert(b"name0".to_vec(), b"v0".to_vec()); // abs=0
+        decoder.insert(b"name1".to_vec(), b"v1".to_vec()); // abs=1
+
+        // Required Insert Count = 2 (エンコード値 3)、Delta Base = 0 (Sign=1)、
+        // Literal Field Line with Post-Base Name Reference (N=1, 0x08)、
+        // 値長 1、値 "v"。
+        let data = [0x03, 0x80, 0x08, 0x01, b'v'];
+        let DecodeOutput::Decoded(headers) = decoder
+            .decode(&data)
+            .expect("テスト用フィールドセクションのデコードに成功すること")
+        else {
+            panic!("unexpected Blocked");
+        };
+
+        assert_eq!(headers.len(), 1);
+        assert!(
+            headers[0].never_indexed(),
+            "post-base 名前参照の N=1 が保持されること"
+        );
+        assert_eq!(headers[0].name(), b"name1");
+        assert_eq!(headers[0].value(), b"v");
     }
 
     /// RFC 9204 Section 2.2.3: 動的テーブル参照の absolute index が

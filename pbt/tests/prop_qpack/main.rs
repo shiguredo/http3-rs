@@ -185,7 +185,9 @@ fn prop_set_capacity_roundtrip() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         let mut table = DynamicTable::new();
         let instruction = receiver.process(&mut table).expect("test must succeed");
@@ -218,7 +220,9 @@ fn prop_insert_literal_roundtrip() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         let mut table = DynamicTable::with_capacity(4096);
         let instruction = receiver.process(&mut table).expect("test must succeed");
@@ -248,7 +252,9 @@ fn prop_duplicate_roundtrip() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         // テーブルにエントリを追加
         let mut table = DynamicTable::with_capacity(4096);
@@ -402,7 +408,9 @@ fn prop_encoder_stream_sequential() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         let mut table = DynamicTable::new();
 
@@ -601,6 +609,53 @@ fn prop_encoder_decoder_roundtrip_literal() -> noprop::TestResult {
         assert_eq!(decoded.len(), 1);
         assert_eq!(&decoded[0].name(), &name);
         assert_eq!(&decoded[0].value(), &value);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Property: N=1 (never-indexed) を指定したヘッダーは静的テーブルの完全一致でも
+/// Indexed Field Line に変換されず、デコード後も N=1 が保持されること
+/// (RFC 9204 Section 4.5.4 / RFC 7541 Section 6.2.2)。
+#[test]
+fn prop_never_indexed_roundtrip_static() -> noprop::TestResult {
+    use shiguredo_http3::qpack::STATIC_TABLE;
+
+    let seed = noprop::seed_from_env_or_time("PROP_QPACK_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(256, |ctx| {
+        // 半分は静的テーブルと完全一致するヘッダー (Indexed Field Line 経路)、
+        // 残りは完全一致しないヘッダー (リテラル経路) を生成する。
+        let (name, value) = if noprop::sample_choice(ctx, &[true, false]) {
+            let idx = noprop::sample_usize_in(ctx, 0..STATIC_TABLE_LEN);
+            (
+                STATIC_TABLE[idx].name().to_vec(),
+                STATIC_TABLE[idx].value().to_vec(),
+            )
+        } else {
+            (valid_header_name(ctx), valid_header_value(ctx))
+        };
+        let header = wire_header(&name, &value).with_never_indexed(true);
+
+        let mut encoder = Encoder::new().use_huffman(false);
+        let decoder = Decoder::new();
+        let mut buf = vec![0u8; 1024];
+        let encoded_len = encoder
+            .encode(&mut buf, &[header], 0)
+            .expect("test must succeed");
+
+        let decoded = decoder
+            .decode(&buf[..encoded_len])
+            .expect("test must succeed");
+
+        assert_eq!(decoded.len(), 1);
+        assert!(
+            decoded[0].never_indexed(),
+            "N=1 のヘッダーがデコード後に N=0 になっている: name={:?}",
+            String::from_utf8_lossy(&name)
+        );
+        assert_eq!(decoded[0].name(), name.as_slice());
+        assert_eq!(decoded[0].value(), value.as_slice());
         Ok(())
     })?;
     Ok(())
@@ -853,7 +908,9 @@ fn prop_insert_with_name_ref_static_roundtrip() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         let mut table = DynamicTable::with_capacity(4096);
         let instruction = receiver.process(&mut table).expect("test must succeed");
@@ -899,7 +956,9 @@ fn prop_encoder_stream_partial_receive() -> noprop::TestResult {
         let mut table = DynamicTable::with_capacity(4096);
 
         for (i, &byte) in encoded.iter().enumerate() {
-            receiver.receive(&[byte]);
+            receiver
+                .receive(&[byte])
+                .expect("テスト用の受信データが上限内であること");
             let result = receiver.process(&mut table);
 
             if i < encoded.len() - 1 {
@@ -991,7 +1050,9 @@ fn prop_insert_with_name_ref_dynamic_roundtrip() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(4096);
-        receiver.receive(&encoded);
+        receiver
+            .receive(&encoded)
+            .expect("テスト用の受信データが上限内であること");
 
         let instruction = receiver.process(&mut table).expect("test must succeed");
 
@@ -1124,7 +1185,9 @@ fn prop_blocked_then_unblocked() -> noprop::TestResult {
 
         let mut receiver = EncoderStreamReceiver::new();
         receiver.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
-        receiver.receive(&stream_data);
+        receiver
+            .receive(&stream_data)
+            .expect("テスト用の受信データが上限内であること");
         loop {
             match receiver.process(decoder.table_mut()) {
                 Ok(None) | Err(_) => break,

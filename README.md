@@ -112,6 +112,13 @@ let decoder = Decoder::new();
 let decoded = decoder.decode(&buf[..encoded_len])?;
 ```
 
+> [!WARNING]
+> `Decoder::decode` は QPACK の構文検査だけを行い、HTTP/3 の文脈検証
+> (大文字を含むフィールド名、疑似ヘッダーの順序・重複、接続固有フィールド、
+> `content-length` と DATA の整合性など) は行わない。戻り値をそのまま
+> ログ出力・転送せず、接続層と同様に `validation::validate_headers` などの
+> 検証を行うこと。
+
 ### WebTransport over HTTP/3
 
 ```rust
