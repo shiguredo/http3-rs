@@ -1,6 +1,9 @@
 use shiguredo_http3::QpackError;
 use shiguredo_http3::qpack::huffman;
-use shiguredo_http3::qpack::{Decoder, DynamicDecoder};
+use shiguredo_http3::qpack::{
+    DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_STRING_LENGTH, DecodeOutput, Decoder,
+    DynamicDecoder, Encoder, Header,
+};
 
 #[test]
 fn decode_eos_only_returns_error() {
@@ -36,7 +39,7 @@ fn decoder_rejects_string_length_that_wraps_on_32bit() {
     assert!(
         matches!(
             result,
-            Err(QpackError::BufferTooShort | QpackError::DecodeFailed)
+            Err(QpackError::BufferTooShort | QpackError::DecodeFailed | QpackError::StringTooLong)
         ),
         "32 bit で長さが wrap する入力は panic せず拒否されること: {result:?}"
     );
@@ -56,7 +59,7 @@ fn decoder_rejects_literal_name_length_that_wraps_on_32bit() {
     assert!(
         matches!(
             result,
-            Err(QpackError::BufferTooShort | QpackError::DecodeFailed)
+            Err(QpackError::BufferTooShort | QpackError::DecodeFailed | QpackError::StringTooLong)
         ),
         "32 bit で名前長が切り詰められる入力は panic せず拒否されること: {result:?}"
     );
@@ -196,4 +199,177 @@ fn decoder_preserves_never_indexed_literal_with_name_reference() {
     assert!(headers[0].never_indexed());
     assert_eq!(headers[0].name(), b":authority");
     assert_eq!(headers[0].value(), b"v");
+}
+
+// -------------------------------------------------------------------------
+// 復号前のサイズ上限 (QPACK 受信バッファ DoS 対策の残り)
+// -------------------------------------------------------------------------
+
+#[test]
+fn decoder_accepts_encoded_field_section_at_limit_and_rejects_above_it() {
+    // エンコード済みフィールドセクション長の上限ちょうどは受理し、
+    // 1 バイトでも超えると復号前に EncodedFieldSectionTooLarge で拒否すること。
+    let mut encoder = Encoder::new().use_huffman(false);
+    let headers =
+        vec![Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること")];
+    let mut buf = vec![0u8; 128];
+    let encoded_len = encoder
+        .encode(&mut buf, &headers, 0)
+        .expect("テスト用フィールドセクションのエンコードに成功すること");
+
+    let mut decoder = Decoder::new();
+    assert_eq!(
+        decoder.max_encoded_field_section_size(),
+        DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+        "既定のエンコード済みフィールドセクション長の上限が定数と一致すること"
+    );
+
+    decoder.set_max_encoded_field_section_size(encoded_len);
+    assert_eq!(decoder.max_encoded_field_section_size(), encoded_len);
+    assert!(
+        decoder.decode(&buf[..encoded_len]).is_ok(),
+        "上限ちょうどのフィールドセクションは受理されること"
+    );
+
+    decoder.set_max_encoded_field_section_size(encoded_len - 1);
+    assert_eq!(
+        decoder.decode(&buf[..encoded_len]),
+        Err(QpackError::EncodedFieldSectionTooLarge),
+        "上限を 1 バイト超えるフィールドセクションは復号前に拒否されること"
+    );
+}
+
+#[test]
+fn decoder_rejects_declared_string_length_above_limit() {
+    // 非 Huffman のリテラル名と値を持つフィールドセクションで、宣言された
+    // 文字列長が上限を超える場合は StringTooLong で拒否すること。
+    let name = b"x-test";
+    let value = [b'a'; 10];
+    let mut encoder = Encoder::new().use_huffman(false);
+    let headers = vec![Header::new(name, value).expect("テスト用ヘッダーの構築に成功すること")];
+    let mut buf = vec![0u8; 128];
+    let encoded_len = encoder
+        .encode(&mut buf, &headers, 0)
+        .expect("テスト用フィールドセクションのエンコードに成功すること");
+
+    let mut decoder = Decoder::new();
+    assert_eq!(
+        decoder.max_string_length(),
+        DEFAULT_MAX_QPACK_STRING_LENGTH,
+        "既定の文字列長の上限が定数と一致すること"
+    );
+
+    // 名前 6 バイトと値 10 バイトはどちらも上限 10 以内なので受理される。
+    decoder.set_max_string_length(value.len());
+    assert_eq!(decoder.max_string_length(), value.len());
+    assert!(
+        decoder.decode(&buf[..encoded_len]).is_ok(),
+        "上限ちょうどの文字列長は受理されること"
+    );
+
+    // 値の宣言長 10 バイトが上限 9 を超えるため拒否される。
+    decoder.set_max_string_length(value.len() - 1);
+    assert_eq!(
+        decoder.decode(&buf[..encoded_len]),
+        Err(QpackError::StringTooLong),
+        "宣言された文字列長が上限を超える場合は拒否されること"
+    );
+}
+
+#[test]
+fn decoder_rejects_huffman_output_above_limit_before_decode() {
+    // Literal Field Line with Name Reference (静的 :authority) と、
+    // 5 バイトの Huffman 文字列。復号後長の上界は (8 * 5) / 5 + 1 = 9 バイト
+    // なので、上限 8 では復号を始める前に StringTooLong で拒否すること。
+    //
+    // 本体は不正な Huffman (0xff の連続) であり、復号まで進めば
+    // InvalidHuffman になる。StringTooLong との順序も確認できる。
+    let data = [0x00, 0x00, 0x50, 0x85, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+    let mut decoder = Decoder::new();
+    decoder.set_max_string_length(8);
+    assert_eq!(
+        decoder.decode(&data),
+        Err(QpackError::StringTooLong),
+        "Huffman 復号後の上界が上限を超える場合は復号前に拒否されること"
+    );
+
+    // 上界ちょうどの上限 9 なら長さ検査を通過し、復号段階のエラーになる。
+    decoder.set_max_string_length(9);
+    assert_eq!(
+        decoder.decode(&data),
+        Err(QpackError::InvalidHuffman),
+        "上界ちょうどの上限では長さ検査を通過して復号エラーになること"
+    );
+}
+
+#[test]
+fn decoder_rejects_literal_name_length_above_limit() {
+    // Literal Field Line with Literal Name (N=0, H=0, 名前長 7) で、
+    // 上限 4 を超える名前長を宣言すると、名前本体を読む前に拒否すること。
+    let mut data = vec![0x00, 0x00, 0x27];
+    data.extend_from_slice(b"xxxxxxx");
+    data.push(0x00);
+
+    let mut decoder = Decoder::new();
+    decoder.set_max_string_length(4);
+    assert_eq!(
+        decoder.decode(&data),
+        Err(QpackError::StringTooLong),
+        "リテラル名の宣言長が上限を超える場合は拒否されること"
+    );
+}
+
+#[test]
+fn dynamic_decoder_enforces_encoded_field_section_and_string_limits() {
+    // DynamicDecoder でも同じ実装上限が適用され、getter / setter が機能すること。
+    // Required Insert Count = 0, Delta Base = 0, Indexed Field Line
+    // (静的 :method GET) は 3 バイト。
+    let indexed = [0x00, 0x00, 0xd1];
+    let mut decoder = DynamicDecoder::new();
+    assert_eq!(
+        decoder.max_encoded_field_section_size(),
+        DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE
+    );
+    assert_eq!(decoder.max_string_length(), DEFAULT_MAX_QPACK_STRING_LENGTH);
+
+    decoder.set_max_encoded_field_section_size(indexed.len());
+    assert_eq!(
+        decoder.max_encoded_field_section_size(),
+        indexed.len(),
+        "動的デコーダーのエンコード済みフィールドセクション長の上限が設定されること"
+    );
+    assert!(
+        matches!(decoder.decode(&indexed), Ok(DecodeOutput::Decoded(_))),
+        "上限ちょうどのフィールドセクションは受理されること"
+    );
+
+    decoder.set_max_encoded_field_section_size(indexed.len() - 1);
+    assert!(
+        matches!(
+            decoder.decode(&indexed),
+            Err(QpackError::EncodedFieldSectionTooLarge)
+        ),
+        "動的デコーダーでも上限超過は復号前に拒否されること"
+    );
+
+    // Literal Field Line with Name Reference (静的 :authority) と値 5 バイト。
+    let literal = [0x00, 0x00, 0x50, 0x05, b'v', b'a', b'l', b'u', b'e'];
+    decoder.set_max_encoded_field_section_size(literal.len());
+    decoder.set_max_string_length(5);
+    assert_eq!(
+        decoder.max_string_length(),
+        5,
+        "動的デコーダーの文字列長の上限が設定されること"
+    );
+    assert!(
+        matches!(decoder.decode(&literal), Ok(DecodeOutput::Decoded(_))),
+        "上限ちょうどの文字列長は受理されること"
+    );
+
+    decoder.set_max_string_length(4);
+    assert!(
+        matches!(decoder.decode(&literal), Err(QpackError::StringTooLong)),
+        "動的デコーダーでも宣言長が上限を超える文字列は拒否されること"
+    );
 }

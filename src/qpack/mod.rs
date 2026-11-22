@@ -57,6 +57,24 @@ pub const DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 /// (`QPACK_DECOMPRESSION_FAILED`) で拒否する (RFC 9204 Section 7.4)。
 pub const DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
+/// エンコード済みフィールドセクション長の既定上限 (バイト)
+///
+/// RFC 9204 Section 7.4 は、実装がエンコード済みフィールドセクションの長さに
+/// 上限を設けることを求めている。デコーダーは復号を始める前に `data.len()` を
+/// 検査し、上限を超えた場合は
+/// [`QpackError::EncodedFieldSectionTooLarge`](crate::error::QpackError::EncodedFieldSectionTooLarge)
+/// で拒否する。Huffman 復号後の展開は最大でも約 1.6 倍のため、この上限で
+/// 復号に使うメモリの上限も抑えられる。
+pub const DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE: usize = 16 * 1024 * 1024;
+
+/// QPACK 文字列長の既定上限 (バイト)
+///
+/// RFC 9204 Section 7.4 は、実装が文字列長の上限を設けることを求めている。
+/// デコーダーは宣言された長さと Huffman 復号後の上界
+/// (`(8 * length) / 5 + 1`) を復号・確保の前に検査し、上限を超えた場合は
+/// [`QpackError::StringTooLong`](crate::error::QpackError::StringTooLong) で拒否する。
+pub const DEFAULT_MAX_QPACK_STRING_LENGTH: usize = 16 * 1024 * 1024;
+
 pub use decoder::{DecodeOutput, Decoder, DynamicDecoder};
 pub use decoder_stream::{DecoderInstruction, DecoderStream, DecoderStreamReceiver};
 pub use dynamic_table::{DynamicEntry, DynamicTable};

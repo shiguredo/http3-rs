@@ -1658,6 +1658,18 @@ impl Connection {
         Ok(())
     }
 
+    /// QPACK デコード前のエンコード済みフィールドセクション長を検査する
+    ///
+    /// HEADERS / Trailers フレームのペイロードは、QPACK デコード前にフレーム
+    /// デコーダーが `Vec` へコピーする。デコード関数も先頭で同じ上限を検査するが、
+    /// 接続層でも接続エラーとして早期に拒否する (RFC 9204 Section 7.4)。
+    fn check_encoded_field_section_size(&self, encoded: &[u8]) -> Result<(), Error> {
+        if encoded.len() > self.qpack_dynamic_decoder.max_encoded_field_section_size() {
+            return Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed));
+        }
+        Ok(())
+    }
+
     /// ストリームのフレームを処理する
     ///
     /// `handle_bidirectional_stream` と `retry_blocked_streams` の両方から呼ばれる。
@@ -1680,6 +1692,7 @@ impl Connection {
             match received {
                 RawReceivedData::Headers(encoded) => {
                     let is_trailer = false;
+                    self.check_encoded_field_section_size(&encoded)?;
 
                     match self
                         .qpack_dynamic_decoder
@@ -1711,6 +1724,7 @@ impl Connection {
                 }
                 RawReceivedData::Trailers(encoded) => {
                     let is_trailer = true;
+                    self.check_encoded_field_section_size(&encoded)?;
                     match self
                         .qpack_dynamic_decoder
                         .decode(&encoded)
@@ -8496,6 +8510,43 @@ mod tests {
                 .qpack_blocked_buffer_len(),
             1024,
             "エラー後もブロック中バッファ長が増えないこと"
+        );
+    }
+
+    /// HEADERS フレームのペイロード長がデコーダーの上限を超える場合、
+    /// QPACK デコード前に `QPACK_DECOMPRESSION_FAILED` の接続エラーとして
+    /// 拒否されること。
+    #[test]
+    fn test_qpack_encoded_field_section_size_limit_is_connection_error() {
+        let mut conn = Connection::server(Settings::default());
+        // テスト用に小さい上限へ変更する (既定値は 16 MiB)。
+        conn.qpack_dynamic_decoder
+            .set_max_encoded_field_section_size(4);
+
+        // HEADERS フレーム (型 0x01、長さ 5、QPACK ペイロード 5 バイト)。
+        // ペイロードは上限 4 を超えるため、フィールドセクションとして
+        // 解釈する前に拒否される。
+        let err = conn
+            .feed_stream(0, &[0x01, 0x05, 0x00, 0x00, 0xd1, 0x00, 0x00], false)
+            .expect_err("上限超過の HEADERS は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+        );
+
+        // 接続エラー状態になるため、後続の DATA は受理されない。
+        let err = conn
+            .feed_stream(0, &[0x00, 0x01, b'x'], false)
+            .expect_err("接続エラー後の DATA は拒否されること");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "接続エラー後の受信は同じ接続エラーで拒否されること: {err:?}"
         );
     }
 

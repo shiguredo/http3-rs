@@ -301,6 +301,16 @@ pub enum QpackError {
     /// RFC 9204 Section 3.2.2 / 4.3.1: 容量の縮小で evict 不可のエントリを
     /// 削除してはならない。削除が必要な場合は容量変更を延期する。
     EvictionBlocked,
+    /// エンコード済みフィールドセクションが実装上限を超えている
+    ///
+    /// RFC 9204 Section 7.4: 実装が定めた encoded field section の長さの上限を
+    /// 超えた場合に返す。復号を始める前の `data.len()` 検査で検出する。
+    EncodedFieldSectionTooLarge,
+    /// 文字列長が実装上限を超えている
+    ///
+    /// RFC 9204 Section 7.4: 実装が定めた文字列長の上限を超えた場合に返す。
+    /// 宣言された長さと Huffman 復号後の出力長の上界を、復号・確保の前に検査する。
+    StringTooLong,
 }
 
 impl fmt::Display for QpackError {
@@ -320,6 +330,10 @@ impl fmt::Display for QpackError {
                     "capacity reduction requires evicting unacknowledged entries"
                 )
             }
+            Self::EncodedFieldSectionTooLarge => {
+                write!(f, "encoded field section exceeds implementation limit")
+            }
+            Self::StringTooLong => write!(f, "encoded string exceeds implementation limit"),
         }
     }
 }

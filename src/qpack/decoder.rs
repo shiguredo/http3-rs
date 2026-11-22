@@ -16,6 +16,7 @@ use super::header::Header;
 use super::integer;
 use super::table::get_static_entry_u64;
 use super::wire::try_usize;
+use super::{DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_STRING_LENGTH};
 
 /// QPACK 動的デコードの結果 (RFC 9204 Section 2.1.2)
 #[derive(Debug)]
@@ -56,10 +57,32 @@ fn header_size(header: &Header) -> u64 {
 }
 
 /// QPACK デコーダー
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Decoder {
     /// 最大ヘッダーリストサイズ
     max_field_section_size: u64,
+    /// エンコード済みフィールドセクション長の上限 (バイト)
+    ///
+    /// 復号を始める前に `data.len()` を検査する。既定値は
+    /// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    max_encoded_field_section_size: usize,
+    /// 文字列長の上限 (バイト)
+    ///
+    /// 宣言された長さと Huffman 復号後の出力長の上界を、復号・確保の前に
+    /// 検査する。既定値は [`DEFAULT_MAX_QPACK_STRING_LENGTH`]。
+    max_string_length: usize,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        // 既存の `Default` 実装と同じく `max_field_section_size` は 0 のままにし、
+        // 実装上限だけは既定値を設定する (実装上限 0 では常に拒否してしまうため)。
+        Self {
+            max_field_section_size: 0,
+            max_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+            max_string_length: DEFAULT_MAX_QPACK_STRING_LENGTH,
+        }
+    }
 }
 
 impl Decoder {
@@ -67,6 +90,8 @@ impl Decoder {
     pub fn new() -> Self {
         Self {
             max_field_section_size: 16 * 1024,
+            max_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+            max_string_length: DEFAULT_MAX_QPACK_STRING_LENGTH,
         }
     }
 
@@ -74,6 +99,34 @@ impl Decoder {
     pub fn max_field_section_size(mut self, size: u64) -> Self {
         self.max_field_section_size = size;
         self
+    }
+
+    /// エンコード済みフィールドセクション長の上限 (バイト) を設定
+    ///
+    /// 上限を超える入力は、内容の復号を始める前に
+    /// [`QpackError::EncodedFieldSectionTooLarge`] で拒否される
+    /// (RFC 9204 Section 7.4)。
+    pub fn set_max_encoded_field_section_size(&mut self, size: usize) {
+        self.max_encoded_field_section_size = size;
+    }
+
+    /// エンコード済みフィールドセクション長の上限 (バイト) を取得
+    pub fn max_encoded_field_section_size(&self) -> usize {
+        self.max_encoded_field_section_size
+    }
+
+    /// 文字列長の上限 (バイト) を設定
+    ///
+    /// 宣言された長さと Huffman 復号後の出力長の上界が上限を超える入力は、
+    /// 復号・確保の前に [`QpackError::StringTooLong`] で拒否される
+    /// (RFC 9204 Section 7.4)。
+    pub fn set_max_string_length(&mut self, size: usize) {
+        self.max_string_length = size;
+    }
+
+    /// 文字列長の上限 (バイト) を取得
+    pub fn max_string_length(&self) -> usize {
+        self.max_string_length
     }
 
     /// エンコードされたフィールドセクションをデコード
@@ -87,7 +140,19 @@ impl Decoder {
     /// 接続層 (`Connection`) は受信ヘッダーを `validation::validate_headers` で
     /// 検証する。この API を単独で使う場合は、戻り値をそのままログ出力・転送せず、
     /// 呼び出し側で文脈に応じた `validation` モジュールの検証を行うこと。
+    ///
+    /// # エラー
+    ///
+    /// `data.len()` が
+    /// [`Self::max_encoded_field_section_size`] を超える場合は
+    /// [`QpackError::EncodedFieldSectionTooLarge`]、文字列長が
+    /// [`Self::max_string_length`] を超える場合は
+    /// [`QpackError::StringTooLong`] を返す。どちらも復号・確保の前に検査する。
     pub fn decode(&self, data: &[u8]) -> Result<Vec<Header>, QpackError> {
+        // 復号・確保の前に encoded field section 長を検査する (RFC 9204 Section 7.4)。
+        if data.len() > self.max_encoded_field_section_size {
+            return Err(QpackError::EncodedFieldSectionTooLarge);
+        }
         if data.len() < 2 {
             return Err(QpackError::BufferTooShort);
         }
@@ -238,7 +303,7 @@ impl Decoder {
 
     /// 文字列をデコード
     fn decode_string(&self, data: &[u8]) -> Result<(Vec<u8>, usize), QpackError> {
-        super::wire::decode_string(data)
+        super::wire::decode_string(data, self.max_string_length)
     }
 
     /// 長さ指定で文字列をデコード
@@ -248,7 +313,7 @@ impl Decoder {
         length: usize,
         is_huffman: bool,
     ) -> Result<(Vec<u8>, usize), QpackError> {
-        super::wire::decode_string_with_len(data, length, is_huffman)
+        super::wire::decode_string_with_len(data, length, is_huffman, self.max_string_length)
     }
 }
 
@@ -265,6 +330,16 @@ pub struct DynamicDecoder {
     max_table_capacity: u64,
     /// 最後にデコードした Required Insert Count
     last_required_insert_count: u64,
+    /// エンコード済みフィールドセクション長の上限 (バイト)
+    ///
+    /// 復号を始める前に `data.len()` を検査する。既定値は
+    /// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    max_encoded_field_section_size: usize,
+    /// 文字列長の上限 (バイト)
+    ///
+    /// 宣言された長さと Huffman 復号後の出力長の上界を、復号・確保の前に
+    /// 検査する。既定値は [`DEFAULT_MAX_QPACK_STRING_LENGTH`]。
+    max_string_length: usize,
 }
 
 impl Default for DynamicDecoder {
@@ -281,6 +356,8 @@ impl DynamicDecoder {
             max_field_section_size: 16 * 1024,
             max_table_capacity: 0,
             last_required_insert_count: 0,
+            max_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+            max_string_length: DEFAULT_MAX_QPACK_STRING_LENGTH,
         }
     }
 
@@ -293,6 +370,34 @@ impl DynamicDecoder {
     /// 最大フィールドセクションサイズを設定
     pub fn set_max_field_section_size(&mut self, size: u64) {
         self.max_field_section_size = size;
+    }
+
+    /// エンコード済みフィールドセクション長の上限 (バイト) を設定
+    ///
+    /// 上限を超える入力は、内容の復号を始める前に
+    /// [`QpackError::EncodedFieldSectionTooLarge`] で拒否される
+    /// (RFC 9204 Section 7.4)。
+    pub fn set_max_encoded_field_section_size(&mut self, size: usize) {
+        self.max_encoded_field_section_size = size;
+    }
+
+    /// エンコード済みフィールドセクション長の上限 (バイト) を取得
+    pub fn max_encoded_field_section_size(&self) -> usize {
+        self.max_encoded_field_section_size
+    }
+
+    /// 文字列長の上限 (バイト) を設定
+    ///
+    /// 宣言された長さと Huffman 復号後の出力長の上界が上限を超える入力は、
+    /// 復号・確保の前に [`QpackError::StringTooLong`] で拒否される
+    /// (RFC 9204 Section 7.4)。
+    pub fn set_max_string_length(&mut self, size: usize) {
+        self.max_string_length = size;
+    }
+
+    /// 文字列長の上限 (バイト) を取得
+    pub fn max_string_length(&self) -> usize {
+        self.max_string_length
     }
 
     /// 最大テーブル容量を設定
@@ -326,7 +431,19 @@ impl DynamicDecoder {
     /// `validation::validate_headers` で検証する。この API を単独で使う場合は、
     /// 戻り値をそのままログ出力・転送せず、呼び出し側で文脈に応じた
     /// `validation` モジュールの検証を行うこと。
+    ///
+    /// # エラー
+    ///
+    /// `data.len()` が
+    /// [`Self::max_encoded_field_section_size`] を超える場合は
+    /// [`QpackError::EncodedFieldSectionTooLarge`]、文字列長が
+    /// [`Self::max_string_length`] を超える場合は
+    /// [`QpackError::StringTooLong`] を返す。どちらも復号・確保の前に検査する。
     pub fn decode(&mut self, data: &[u8]) -> Result<DecodeOutput, QpackError> {
+        // 復号・確保の前に encoded field section 長を検査する (RFC 9204 Section 7.4)。
+        if data.len() > self.max_encoded_field_section_size {
+            return Err(QpackError::EncodedFieldSectionTooLarge);
+        }
         if data.len() < 2 {
             return Err(QpackError::BufferTooShort);
         }
@@ -571,7 +688,7 @@ impl DynamicDecoder {
         };
 
         // Value
-        let (value, value_len) = decode_string(&data[offset..])?;
+        let (value, value_len) = self.decode_string(&data[offset..])?;
         offset += value_len;
 
         Ok((header_from_decoded(name, value, never_indexed)?, offset))
@@ -612,7 +729,7 @@ impl DynamicDecoder {
         let name = entry.name.clone();
 
         // Value
-        let (value, value_len) = decode_string(&data[offset..])?;
+        let (value, value_len) = self.decode_string(&data[offset..])?;
         offset += value_len;
 
         Ok((header_from_decoded(name, value, never_indexed)?, offset))
@@ -636,14 +753,30 @@ impl DynamicDecoder {
         // 32 bit 環境で巨大な長さが切り詰められて別の名前として受理されないよう、
         // `usize` への変換を検査する。
         let name_len = try_usize(name_len_value).ok_or(QpackError::DecodeFailed)?;
-        let (name, name_bytes) = decode_string_with_len(&data[offset..], name_len, is_huffman)?;
+        let (name, name_bytes) =
+            self.decode_string_with_len(&data[offset..], name_len, is_huffman)?;
         offset += name_bytes;
 
         // Decode value
-        let (value, value_len) = decode_string(&data[offset..])?;
+        let (value, value_len) = self.decode_string(&data[offset..])?;
         offset += value_len;
 
         Ok((header_from_decoded(name, value, never_indexed)?, offset))
+    }
+
+    /// 文字列をデコード
+    fn decode_string(&self, data: &[u8]) -> Result<(Vec<u8>, usize), QpackError> {
+        super::wire::decode_string(data, self.max_string_length)
+    }
+
+    /// 長さ指定で文字列をデコード
+    fn decode_string_with_len(
+        &self,
+        data: &[u8],
+        length: usize,
+        is_huffman: bool,
+    ) -> Result<(Vec<u8>, usize), QpackError> {
+        super::wire::decode_string_with_len(data, length, is_huffman, self.max_string_length)
     }
 
     /// エントリを動的テーブルに挿入
@@ -658,20 +791,6 @@ impl DynamicDecoder {
     pub fn last_required_insert_count(&self) -> u64 {
         self.last_required_insert_count
     }
-}
-
-/// 文字列をデコード
-fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), QpackError> {
-    super::wire::decode_string(data)
-}
-
-/// 長さ指定で文字列をデコード
-fn decode_string_with_len(
-    data: &[u8],
-    length: usize,
-    is_huffman: bool,
-) -> Result<(Vec<u8>, usize), QpackError> {
-    super::wire::decode_string_with_len(data, length, is_huffman)
 }
 
 #[cfg(test)]

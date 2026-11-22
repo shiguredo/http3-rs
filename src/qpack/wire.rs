@@ -17,6 +17,34 @@ pub(crate) fn try_usize(value: u64) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
+/// Huffman 復号後の出力長の上界を返す
+///
+/// RFC 7541 Appendix B の符号長は最小 5 bit のため、Huffman 符号化された
+/// `encoded_len` バイトは高々 `(8 * encoded_len) / 5` バイトに復号される。
+/// 復号・確保の前にこの上界を実装上限と比較する。32 bit 環境で乗算が
+/// 桁あふれしないよう飽和演算を使う。
+fn huffman_decoded_upper_bound(encoded_len: usize) -> usize {
+    encoded_len.saturating_mul(8) / 5 + 1
+}
+
+/// 文字列長が実装上限内かを検査する
+///
+/// 宣言された長さ (`length`) だけでなく、Huffman 符号化されている場合は
+/// 復号後の出力長の上界も検査する。復号を始める前に呼ぶこと。
+fn check_string_length(
+    length: usize,
+    is_huffman: bool,
+    max_string_length: usize,
+) -> Result<(), QpackError> {
+    if length > max_string_length {
+        return Err(QpackError::StringTooLong);
+    }
+    if is_huffman && huffman_decoded_upper_bound(length) > max_string_length {
+        return Err(QpackError::StringTooLong);
+    }
+    Ok(())
+}
+
 /// 文字列を指定された prefix bits でエンコード (ハフマン対応)
 ///
 /// `use_huffman` が true かつハフマン符号化が短くなる場合は H ビットを設定して
@@ -73,8 +101,15 @@ pub(crate) fn encode_string(buf: &mut [u8], data: &[u8], use_huffman: bool) -> O
     Some(total_len)
 }
 
-/// 文字列をデコード (7-bit prefix, ハフマン対応)
-pub(crate) fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), QpackError> {
+/// 文字列をデコード (7-bit prefix, ハフマン対応, 実装上限付き)
+///
+/// `max_string_length` は宣言された文字列長と Huffman 復号後の出力長の上界に
+/// 対する上限である。上限超過は復号・確保の前に
+/// [`QpackError::StringTooLong`] で拒否する (RFC 9204 Section 7.4)。
+pub(crate) fn decode_string(
+    data: &[u8],
+    max_string_length: usize,
+) -> Result<(Vec<u8>, usize), QpackError> {
     if data.is_empty() {
         return Err(QpackError::BufferTooShort);
     }
@@ -85,6 +120,7 @@ pub(crate) fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), QpackError>
     // 32 bit 環境では `length as usize` が切り詰められ、prefix_len との加算が
     // wrap してスライスの範囲外アクセスになる。変換と加算を検査する。
     let length = try_usize(length).ok_or(QpackError::DecodeFailed)?;
+    check_string_length(length, is_huffman, max_string_length)?;
     let total_len = prefix_len
         .checked_add(length)
         .ok_or(QpackError::DecodeFailed)?;
@@ -103,12 +139,17 @@ pub(crate) fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), QpackError>
     Ok((decoded, total_len))
 }
 
-/// 長さ指定で文字列をデコード
+/// 長さ指定で文字列をデコード (実装上限付き)
+///
+/// `length` は呼び出し側が既にデコードした文字列長である。
+/// `max_string_length` を超える場合は [`QpackError::StringTooLong`] を返す。
 pub(crate) fn decode_string_with_len(
     data: &[u8],
     length: usize,
     is_huffman: bool,
+    max_string_length: usize,
 ) -> Result<(Vec<u8>, usize), QpackError> {
+    check_string_length(length, is_huffman, max_string_length)?;
     if data.len() < length {
         return Err(QpackError::BufferTooShort);
     }
