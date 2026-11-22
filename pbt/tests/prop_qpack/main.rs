@@ -1120,6 +1120,8 @@ fn prop_dynamic_encoder_decoder_roundtrip() -> noprop::TestResult {
         encoder
             .set_table_capacity(DYNAMIC_TABLE_CAPACITY)
             .expect("PBT: capacity matches max_table_capacity");
+        // 動的テーブル参照を使うためにブロック可能ストリーム数を設定する
+        encoder.set_peer_max_blocked_streams(100);
 
         let mut decoder = DynamicDecoder::new();
         decoder.set_max_table_capacity(DYNAMIC_TABLE_CAPACITY);
@@ -1155,16 +1157,21 @@ fn prop_dynamic_encoder_decoder_roundtrip() -> noprop::TestResult {
             return Ok(());
         };
 
-        match decoder.decode(&buf[..len]) {
-            Ok(DecodeOutput::Decoded(decoded)) => {
-                assert_eq!(headers.len(), decoded.len());
-                for (orig, dec) in headers.iter().zip(decoded.iter()) {
-                    assert_eq!(orig.name().to_vec(), dec.name().to_vec());
-                    assert_eq!(orig.value().to_vec(), dec.value().to_vec());
-                }
+        // エンコーダーストリームでテーブルを同期済みのため、ブロックも
+        // 復号エラーも発生しないこと。
+        let decoded = match decoder.decode(&buf[..len]) {
+            Ok(DecodeOutput::Decoded(decoded)) => decoded,
+            Ok(DecodeOutput::Blocked) => {
+                panic!("PBT: テーブルを同期済みのためブロックしないこと");
             }
-            // テーブル状態の不一致によるブロックやエラーは許容
-            Ok(DecodeOutput::Blocked) | Err(_) => {}
+            Err(e) => {
+                panic!("PBT: テーブルを同期済みのため復号に成功すること: {e:?}");
+            }
+        };
+        assert_eq!(headers.len(), decoded.len());
+        for (orig, dec) in headers.iter().zip(decoded.iter()) {
+            assert_eq!(orig.name().to_vec(), dec.name().to_vec());
+            assert_eq!(orig.value().to_vec(), dec.value().to_vec());
         }
         Ok(())
     })?;
