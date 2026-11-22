@@ -309,6 +309,10 @@ impl RequestStream {
     /// 受信フレームを処理 (生データを返す)
     ///
     /// Connection が QPACK デコードを行うため、エンコードされたヘッダーをそのまま返す。
+    ///
+    /// 受信完了 (`recv_state == Complete`) 後の HEADERS / DATA / TRAILERS は
+    /// 接続層の FIN 前提に頼らず、この API 単体でも拒否する
+    /// (RFC 9114 Section 4.1)。
     pub fn process_raw(&mut self) -> Result<Option<RawReceivedData>, Error> {
         loop {
             let data = self.recv_buf.peek();
@@ -408,6 +412,11 @@ impl RequestStream {
 
             match frame {
                 Frame::Headers(payload) => {
+                    // 受信完了後の HEADERS (トレーラーを含む) は不正
+                    // (RFC 9114 Section 4.1)
+                    if self.recv_state == RequestRecvState::Complete {
+                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
+                    }
                     // トレーラー後の HEADERS は不正 (RFC 9114 Section 4.1)
                     if self.recv_state == RequestRecvState::TrailersReceived {
                         return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
@@ -431,6 +440,10 @@ impl RequestStream {
                     )));
                 }
                 Frame::Data(payload) => {
+                    // 受信完了後の DATA は不正 (RFC 9114 Section 4.1)
+                    if self.recv_state == RequestRecvState::Complete {
+                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
+                    }
                     // HEADERS 前の DATA は接続エラー (RFC 9114 Section 4.1)
                     // トレーラー後の DATA も接続エラー (RFC 9114 Section 4.1)
                     if self.recv_state == RequestRecvState::WaitingHeaders
@@ -1377,6 +1390,102 @@ mod tests {
         assert!(
             matches!(result, RawReceivedData::Data(ref data) if data == &[0x40, 0x41]),
             "ペイロード中の 0x41 は WT_STREAM として扱わないこと: {result:?}"
+        );
+    }
+
+    /// 受信完了 (FIN 受信) 後の HEADERS / DATA / TRAILERS を拒否し、
+    /// 受信状態と bodyLen を変えないこと。接続層の FIN 前提に頼らず、
+    /// 公開 `RequestStream` API 単体でも安全であることを固定する。
+    #[test]
+    fn test_request_stream_rejects_frames_after_complete() {
+        let mut stream = RequestStream::new(0, Role::Server);
+
+        // HEADERS → DATA → FIN の順で受信し、受信完了状態にする。
+        let headers_frame = [0x01, 0x03, 0x00, 0x00, 0xd1];
+        stream.receive(&headers_frame, false);
+        let _ = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("テスト用の処理に成功すること"); // Headers
+        let data_frame = [0x00, 0x02, b'h', b'i'];
+        stream.receive(&data_frame, false);
+        let result = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("テスト用の処理に成功すること");
+        assert!(
+            matches!(result, RawReceivedData::Data(_)),
+            "受信完了前の DATA は受理されること: {result:?}"
+        );
+        assert_eq!(
+            stream.received_body(),
+            b"hi",
+            "受信完了前のボディが保持されていること"
+        );
+
+        stream.receive(&[], true);
+        let result = stream.process_raw().expect("テスト用の処理に成功すること");
+        assert!(
+            matches!(result, Some(RawReceivedData::StreamEnd)),
+            "FIN で StreamEnd が返ること: {result:?}"
+        );
+        assert_eq!(
+            stream.recv_state,
+            RequestRecvState::Complete,
+            "FIN 受信で受信完了状態になること"
+        );
+        assert_eq!(
+            stream.state(),
+            StreamState::RemoteClosed,
+            "FIN 受信でリモート側がクローズされること"
+        );
+
+        // 受信完了後の HEADERS (トレーラーも HEADERS フレームで表現される) は
+        // 接続エラーで拒否し、受信状態と bodyLen を変えない。
+        stream.receive(&headers_frame, false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::FrameUnexpected))
+            ),
+            "受信完了後の HEADERS / TRAILERS は H3_FRAME_UNEXPECTED になること: {result:?}"
+        );
+        assert_eq!(
+            stream.recv_state,
+            RequestRecvState::Complete,
+            "拒否後も受信状態が Complete のままであること"
+        );
+        assert_eq!(
+            stream.state(),
+            StreamState::RemoteClosed,
+            "拒否後もストリーム状態が変わらないこと"
+        );
+        assert_eq!(
+            stream.received_body(),
+            b"hi",
+            "拒否後も bodyLen が変わらないこと"
+        );
+
+        // 受信完了後の DATA も接続エラーで拒否し、bodyLen を変えない。
+        stream.receive(&data_frame, false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::FrameUnexpected))
+            ),
+            "受信完了後の DATA は H3_FRAME_UNEXPECTED になること: {result:?}"
+        );
+        assert_eq!(
+            stream.recv_state,
+            RequestRecvState::Complete,
+            "拒否後も受信状態が Complete のままであること"
+        );
+        assert_eq!(
+            stream.received_body(),
+            b"hi",
+            "拒否後も bodyLen が変わらないこと"
         );
     }
 }
