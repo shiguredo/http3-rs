@@ -1,8 +1,8 @@
 # ローカル破棄したストリームの Section Acknowledgment が deferred_section_acks に残る
 
 - Created: 2026-12-06
-- Completed: {YYYY-MM-DD}
-- Branch: feature/fix-qpack-deferred-section-ack-discard
+- Completed: 2026-12-07
+- Branch: なし
 - Polished: {YYYY-MM-DD}
 
 ## 目的
@@ -64,3 +64,21 @@ Stream Cancellation を送るストリームへ不要な Section Acknowledgment 
 
 - 0237: QPACK のブロック解除で検出したストリームエラーにストリーム ID を付けて返す。
   ローカル破棄で `stream_reset` を使う契約。
+
+## 解決方法
+
+本 issue は対応不要と判断した。現行実装では、`emit_header_events` がデコード完了した
+フィールドセクションに対して `deferred_section_acks` に ack を積み、
+`set_decoder_stream_id` が ack をすべて flush した後に
+`deferred_stream_cancellations` を flush する。したがって、`stream_reset` 後も ack は
+Stream Cancellation より先に送られ、RFC 9204 Section 4.4.1 の「ack 済みセクションしか
+ないストリームへの Section Acknowledgment」に該当しない。
+
+また、RFC 9204 Section 2.2.2.1 は、動的テーブル参照を含むフィールドセクションを
+デコードし終えた時点で Section Acknowledgment を送ることを MUST としている。
+`deferred_section_acks` から当該ストリームの ack を削除するとこの MUST に反するため、
+ack の削除は行わない。Stream Cancellation は参照の解放を通知するものであり、
+Section Acknowledgment の代替ではない (Section 2.2.2.2)。
+
+コード変更は行わず、既存の ack → cancellation の順序を維持する。`CHANGES.md` も
+`CODEBASE.md` の指示により更新しない。
