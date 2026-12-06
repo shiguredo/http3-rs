@@ -1,15 +1,15 @@
-# send_request_inner が既存ストリームを上書きして blocked_by_ricnt のエントリを孤児化し得る
+# send_request_inner が既存ストリームを上書きして受信状態と QPACK ブロック状態を失い得る
 
 - Created: 2026-12-06
 - Completed: {YYYY-MM-DD}
 - Branch: feature/fix-http3-request-stream-overwrite
-- Polished: {YYYY-MM-DD}
+- Polished: 2026-12-07
 
 ## 目的
 
-`Connection::send_request_inner` が `self.streams.insert(stream_id, stream)` で
-既存ストリームを確認せず上書きするのを防ぎ、QPACK のブロック中エントリと
-ストリーム状態の不整合を防ぐ。
+`Connection::send_request_inner` が既存ストリームを確認せず
+`self.streams.insert(stream_id, stream)` で上書きするのを防ぎ、受信済みデータ、
+QPACK のブロック状態、`blocked_by_ricnt` の対応を失わないようにする。
 
 ## 現状
 
@@ -17,47 +17,92 @@
   `self.streams.entry(stream_id).or_insert_with(...)` で作成する。
 - `Connection::send_request_inner` は `next_stream_id` を消費して `RequestStream` を
   作り、`self.streams.insert(stream_id, stream)` で無条件に挿入する。
-- クライアントがまだ送信していない client-initiated bidi stream にピアがデータを
-  送った場合、先に `streams` が作られ、`send_request` の insert で上書きされる。
-  上書き前のストリームが `blocked_by_ricnt` に登録されていると、そのエントリが
-  孤児化し、解除不能になる。
-- 通常の QUIC ではピアが未作成のストリームにデータを送ることはないが、統合層が
-  ストリーム作成順序を保証しない場合に到達し得る。
+- クライアントがまだ送信していない client-initiated bidi stream に統合層が
+  データを渡した場合、先に `streams` が作られ、`send_request` の insert で上書きされる。
+  上書き前のストリームが QPACK ブロック中であれば、そのブロック中ヘッダーと受信バッファが
+  失われる。
+- 上書き後の新しいストリームはブロック中ではないため、`blocked_by_ricnt` のエントリは
+  次回の `retry_blocked_streams` で `take_qpack_blocked_header()` が `None` を返し、
+  `clear_qpack_blocked` と per-entry removal で除去される。つまり「解除不能」にはならない。
+  ただし、除去されるまでは `qpack_blocked_streams` の上限カウントに残るため、
+  `QPACK_DECOMPRESSION_FAILED` を誤って発火し得る。
+- 正当な QUIC 実装は、未作成のローカル開始ストリームに STREAM フレームが届くと
+  `STREAM_STATE_ERROR` で接続を閉じる (RFC 9000 Section 19.8)。この経路に到達するのは、
+  統合層が未作成ストリームのデータを `feed_stream` に誤って渡した場合である。
+- `send_request` の doc は「ローカルな誤用エラーは接続を恒久エラー状態にしない」と
+  している。既存ストリームとの衝突を接続エラーとして返す場合は、この契約を更新し、
+  `remember_connection_error` を通す必要がある。
 
 ## 設計方針
 
-- `send_request_inner` で `self.streams.contains_key(&stream_id)` を確認する。
-- 既存ストリームがある場合は上書きせず、
-  `Error::ConnectionError(ErrorCode::StreamCreationError)` を返す。ピアが未作成の
-  client-initiated bidi stream にデータを送るのは QUIC のストリーム作成規則に
-  反するため、接続エラーとして扱う。
-- `next_stream_id` と QPACK encoder の `track_section` の順序は現行を維持し、
-  既存ストリームを検出した場合は `track_section` より前に拒否する。
-- テストでは `stream_id` 4 のストリームを `streams` に用意し、`blocked_by_ricnt` に
-  `(1, 4)` を登録した状態で `send_request` を呼ぶ。上書きされず、
-  `ConnectionError(StreamCreationError)` が返り、既存ストリームとブロック中エントリが
-  残ることを確認する。
+- `send_request_inner` の冒頭、ロールと制御ストリームの確認後、
+  `encode_qpack_headers` と `next_stream_id` の消費より前に、
+  `self.streams.contains_key(&self.next_stream_id)` を確認する。
+- 既存ストリームがある場合は、`next_stream_id` を消費せず、QPACK エンコードも行わず、
+  `Error::ConnectionError(ErrorCode::StreamCreationError)` を返す。
+  この衝突エラーは、`send_request_inner` の衝突分岐でのみ `remember_connection_error` を
+  通して記録し、以後の API 呼び出しも同じ接続エラーを返すようにする。
+  `send_request` 全体を `remember_connection_error` で包んではならない。ロール違反、
+  制御ストリーム未設定、QPACK バッファの見積り不足、peer の
+  `MAX_FIELD_SECTION_SIZE` 超過などのローカル誤用は、従来どおり接続を恒久エラーにしない。
+- RFC 9000 Section 19.8 は QUIC transport の `STREAM_STATE_ERROR` を要求するが、
+  本クレートの `Error` は QUIC transport error を表現しない。H3 層の接続エラーとして
+  `H3_STREAM_CREATION_ERROR` (RFC 9114 Section 8.1) を使い、その理由をコメントと doc に書く。
+- `send_request` の doc を更新し、既存ストリームとの衝突だけは接続を継続できない
+  例外であることを明記する。
+- テストは `src/connection/mod.rs` の inline テストで行う。private な `next_stream_id`、
+  `streams`、`blocked_by_ricnt` を直接操作するため。
+  - `Connection::client(Settings::default())` に `set_control_stream_id(2)` を設定する。
+  - `next_stream_id` を 4 にする。
+  - `RequestStream::new(4, Role::Client)` に
+    `set_qpack_blocked(true, 1, Some((b"encoded".to_vec(), false)))` を設定して
+    `streams` に挿入し、`blocked_by_ricnt` に `(1, 4)` を登録する。
+  - 有効なリクエストヘッダーで `send_request` を呼び、
+    `ConnectionError(StreamCreationError)` を確認する。
+  - `next_stream_id` が 4 のまま、stream 4 がブロック中で
+    `take_qpack_blocked_header()` が `Some` を返し、`blocked_by_ricnt` に `(1, 4)` が
+    残ることを確認する。
+  - 2 回目の `send_request` も同じ接続エラーを返すことを確認する。
+  - `Connection::error` が `Some(ConnectionError(StreamCreationError))` であり、
+    `poll_event` も同じ接続エラーを返すことを確認する。
+  - 既存の `tests/test_connection.rs` の `local_send_error_does_not_latch_connection` が
+    引き続き通ることを確認する。
+- テストのために private API を公開しない。テストは inline の `#[cfg(test)]` に置く。
 
 ## 完了条件
 
 - 既存ストリームがある `send_request` が既存ストリームを上書きしない。
-- 既存の `blocked_by_ricnt` エントリが孤児化しない。
-- `ConnectionError(StreamCreationError)` を返すテストが追加される。
+- 拒否時に `next_stream_id` を消費せず、QPACK エンコーダーを変更しない。
+- 既存ストリームのブロック状態、ブロック中ヘッダー、`blocked_by_ricnt` のエントリが残る。
+- `ConnectionError(StreamCreationError)` が `remember_connection_error` を通り、
+  以後の `send_request` も同じエラーを返す。
+- ロール違反、制御ストリーム未設定、QPACK バッファ不足などのローカル誤用は、
+  従来どおり接続を恒久エラーにしない。既存の
+  `local_send_error_does_not_latch_connection` が通る。
+- `send_request` の doc が新しい契約に一致する。
 - `cargo test --workspace --exclude interop_h3 --exclude interop_wt`、
   `cargo fmt --all -- --check`、
   `cargo clippy --workspace --all-targets -- -D warnings` が通る。
 
 ## 関連ファイル
 
-- `src/connection/mod.rs`: `send_request_inner`、`handle_bidirectional_stream`、
-  `blocked_by_ricnt`
-- `src/stream/request.rs`: `RequestStream`
+- `src/connection/mod.rs`: `send_request`、`send_request_inner`、
+  `handle_bidirectional_stream`、`next_stream_id`、`streams`、`blocked_by_ricnt`、
+  `remember_connection_error`
+- `src/stream/request.rs`: `RequestStream`、`set_qpack_blocked`、
+  `take_qpack_blocked_header`
+- `src/error.rs`: `ErrorCode::StreamCreationError`
 
 ## 一次資料
 
-- `refs/quic/rfc9000.txt` Section 2.1: ストリーム ID と開始方向
-- `refs/h3/rfc9114.txt` Section 6.1: ストリーム作成エラー
+- `refs/quic/rfc9000.txt` Section 19.8: 未作成のローカル開始ストリームへの STREAM フレームは
+  `STREAM_STATE_ERROR`
+- `refs/h3/rfc9114.txt` Section 8.1: `H3_STREAM_CREATION_ERROR` の定義
 
 ## 関連
 
-- 0237: QPACK のブロック解除で検出したストリームエラーにストリーム ID を付けて返す。
+- 0236: `retry_blocked_streams` の per-entry removal と `clear_qpack_blocked` の
+  None 分岐。本 issue の「解除不能」という以前の記述はこの修正後の挙動と一致しないため、
+  現状の害を「受信状態の喪失」と「上限カウントの一時的な残存」に修正した。
+- 0237: QPACK のブロック解除で検出したストリームエラーに ID を付ける別経路。
+  本 issue の `send_request` 上書き経路では `StreamErrorWithId` を使わない。
