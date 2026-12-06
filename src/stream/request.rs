@@ -162,6 +162,26 @@ impl RequestStream {
         self.stream_id
     }
 
+    /// 受信・送信の状態を持たない、登録直後の空ストリームかどうか
+    ///
+    /// 統合層が QUIC の双方向ストリームを開いた直後に `feed_stream(..., &[], false)` で
+    /// 登録したストリームを、`send_request` が同じ ID で置き換えられるようにする。
+    /// 部分フレームは `first_frame_processed` が false のまま `recv_buf` に残るため、
+    /// 受信バッファと FIN も明示的に確認する。フレーム処理後のみ変化する状態は
+    /// 将来の変更に備えて防御的に確認する。
+    pub(crate) fn is_pristine(&self) -> bool {
+        self.state == StreamState::Open
+            && self.send_state == RequestSendState::Initial
+            && !self.send_buf.has_pending()
+            && self.recv_state == RequestRecvState::WaitingHeaders
+            && self.recv_buf.pending_len() == 0
+            && !self.recv_buf.is_fin()
+            && self.recv_headers.is_empty()
+            && self.recv_body.is_empty()
+            && !self.qpack_blocked
+            && !self.first_frame_processed
+    }
+
     /// 受信ボディの累積上限を設定する
     ///
     /// 既定値は [`DEFAULT_MAX_RECEIVED_BODY_SIZE`]。`Connection` は自身の

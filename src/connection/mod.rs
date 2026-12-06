@@ -2185,6 +2185,15 @@ impl Connection {
     /// QPACK バッファの見積り不足など) であり、受信したプロトコル違反ではないため
     /// 接続を恒久エラー状態にはしない (`remember_connection_error` を通さない)。
     /// 呼び出し側はエラー後も接続を継続できる。
+    ///
+    /// ただし、`next_stream_id` に対応するストリームが送受信の状態や QPACK ブロック状態を
+    /// 持つ場合は、受信状態の破壊を防ぐため `ConnectionError(StreamCreationError)` を
+    /// 返し、接続を恒久エラー状態にする。この場合は以後の呼び出しも同じ接続エラーを返す。
+    /// 統合層が QUIC ストリームを開いた直後に空の
+    /// `feed_stream(stream_id, &[], false)` で登録したストリームは、送受信の状態を
+    /// 持たないため同じ ID で置き換える。
+    /// この衝突は、RFC 9000 Section 19.8 のピア違反、または統合層が未作成ストリームの
+    /// データを誤って渡したことに由来する。
     pub(crate) fn send_request(&mut self, headers: &[Header], fin: bool) -> Result<u64, Error> {
         self.send_request_inner(headers, fin)
     }
@@ -2235,6 +2244,25 @@ impl Connection {
         // SETTINGS を先に送信できる状態でなければリクエストを生成しない
         if self.control_send.stream_id().is_none() {
             return Err(Error::ConnectionError(ErrorCode::InternalError));
+        }
+
+        // `next_stream_id` に既に送受信の状態や QPACK ブロック状態を持つストリームがある
+        // 場合、上書きすると受信バッファと QPACK ブロック状態を失う。RFC 9000
+        // Section 19.8 は未作成のローカル開始ストリームへの STREAM フレームを
+        // STREAM_STATE_ERROR とするが、本クレートは QUIC transport error を表現しない
+        // ため、H3 の接続エラー H3_STREAM_CREATION_ERROR で代用する。
+        //
+        // 統合層が QUIC の双方向ストリームを開いた直後に `feed_stream(..., &[], false)` で
+        // 登録した空のストリームは、受信状態を持たないため置き換えてよい。
+        // 置き換えは後段の `streams.insert` で行う。
+        if self
+            .streams
+            .get(&self.next_stream_id)
+            .is_some_and(|stream| !stream.is_pristine())
+        {
+            return self.remember_connection_error(Err(Error::ConnectionError(
+                ErrorCode::StreamCreationError,
+            )));
         }
 
         // 送信ヘッダーの検証 (RFC 9114 Section 4.1, 4.2, 4.3.1)
@@ -2775,24 +2803,168 @@ mod tests {
     #[test]
     fn test_send_request() {
         let mut conn = Connection::client(Settings::default());
-        conn.set_control_stream_id(2).expect("test must succeed");
+        conn.set_control_stream_id(2)
+            .expect("制御ストリームを設定できること");
         let headers = vec![
-            Header::new(b":method", b"GET").expect("test must succeed"),
-            Header::new(b":path", b"/").expect("test must succeed"),
-            Header::new(b":scheme", b"https").expect("test must succeed"),
-            Header::new(b":authority", b"example.com").expect("test must succeed"),
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
         ];
 
         let stream_id = conn
             .send_request(&headers, true)
-            .expect("test must succeed");
+            .expect("リクエストを送信できること");
         assert_eq!(stream_id, 0);
 
         // 次のリクエスト
         let stream_id2 = conn
             .send_request(&headers, true)
-            .expect("test must succeed");
+            .expect("次のリクエストを送信できること");
         assert_eq!(stream_id2, 4);
+    }
+
+    #[test]
+    fn test_send_request_rejects_existing_stream() {
+        // 受信データで既に作られたストリームを send_request が上書きしないこと。
+        // 上書きすると受信バッファと QPACK ブロック状態が失われる。
+        let mut conn = Connection::client(Settings::default());
+        conn.set_control_stream_id(2)
+            .expect("制御ストリームを設定できること");
+        conn.next_stream_id = 4;
+
+        let mut stream = RequestStream::new(4, Role::Client);
+        stream.set_qpack_blocked(true, 1, Some((b"encoded".to_vec(), false)));
+        conn.streams.insert(4, stream);
+        conn.blocked_by_ricnt.insert((1, 4));
+
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+
+        let err = conn.send_request(&headers, true).unwrap_err();
+        assert!(
+            matches!(&err, Error::ConnectionError(ErrorCode::StreamCreationError)),
+            "既存ストリームとの衝突は接続エラーになること: {err:?}"
+        );
+        assert_eq!(
+            conn.next_stream_id, 4,
+            "衝突時はストリーム ID を消費しないこと"
+        );
+        assert!(
+            conn.streams
+                .get(&4)
+                .expect("既存ストリームが残ること")
+                .is_qpack_blocked(),
+            "既存ストリームのブロック状態が残ること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "blocked_by_ricnt のエントリが残ること"
+        );
+        assert!(
+            conn.streams
+                .get_mut(&4)
+                .expect("既存ストリームが残ること")
+                .take_qpack_blocked_header()
+                .is_some(),
+            "ブロック中のヘッダーが残ること"
+        );
+        assert_eq!(
+            conn.error,
+            Some(Error::ConnectionError(ErrorCode::StreamCreationError)),
+            "衝突エラーが接続に記録されること"
+        );
+        let polled = conn
+            .poll_event()
+            .expect_err("接続エラー状態のため poll_event も失敗すること");
+        assert_eq!(
+            polled,
+            Error::ConnectionError(ErrorCode::StreamCreationError),
+            "poll_event も同じ接続エラーを返すこと"
+        );
+        let err2 = conn.send_request(&headers, true).unwrap_err();
+        assert_eq!(err2, err, "衝突エラー後に同じ接続エラーが返ること");
+    }
+
+    #[test]
+    fn test_send_request_replaces_pristine_registered_stream() {
+        // QUIC ストリームを開いた直後に空の feed_stream で登録したストリームは、
+        // 受信状態を持たないため send_request が同じ ID で置き換えられること。
+        let mut conn = Connection::client(Settings::default());
+        conn.set_control_stream_id(2)
+            .expect("制御ストリームを設定できること");
+        conn.feed_stream(0, &[], false)
+            .expect("空の QUIC ストリーム登録に成功すること");
+        assert!(
+            conn.streams.contains_key(&0),
+            "空のストリームが登録されること"
+        );
+
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let stream_id = conn
+            .send_request(&headers, true)
+            .expect("空のストリームは同じ ID で置き換えられること");
+        assert_eq!(stream_id, 0, "同じストリーム ID が返ること");
+        let (data, fin) = conn
+            .take_stream_data(0)
+            .expect("置き換え後にヘッダーが送信待ちであること");
+        assert!(!data.is_empty(), "HEADERS データが空でないこと");
+        assert_eq!(data[0], 0x01, "HEADERS フレームから始まること");
+        assert!(!fin, "HEADERS の交付時点では FIN でないこと");
+        assert!(conn.error.is_none(), "接続エラーにならないこと");
+    }
+
+    #[test]
+    fn test_send_request_rejects_partial_received_stream() {
+        // 受信バッファに部分フレームが残るストリームは、send_request が上書きしないこと。
+        let mut conn = Connection::client(Settings::default());
+        conn.set_control_stream_id(2)
+            .expect("制御ストリームを設定できること");
+        conn.feed_stream(0, &[0x01], false)
+            .expect("部分フレームの受信に成功すること");
+        assert_eq!(
+            conn.streams
+                .get(&0)
+                .expect("受信ストリームが残ること")
+                .qpack_blocked_buffer_len(),
+            1,
+            "部分フレームが受信バッファに残ること"
+        );
+
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let err = conn
+            .send_request(&headers, true)
+            .expect_err("部分フレームが残るストリームは上書きしないこと");
+        assert!(
+            matches!(&err, Error::ConnectionError(ErrorCode::StreamCreationError)),
+            "部分フレームが残るストリームは接続エラーになること: {err:?}"
+        );
+        assert_eq!(
+            conn.streams
+                .get(&0)
+                .expect("受信ストリームが残ること")
+                .qpack_blocked_buffer_len(),
+            1,
+            "拒否後も部分フレームが残ること"
+        );
     }
 
     #[test]

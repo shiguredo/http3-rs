@@ -136,6 +136,12 @@ impl ClientConnection {
     /// `fin=true` の場合は送信方向クローズ (FIN) を設定する。FIN はデータが全て
     /// 消費された後に `get_stream_data` / `take_stream_data` を再度呼び出したときに
     /// 交付される (RFC 9114 Section 4.1)。
+    ///
+    /// 次に割り当てるストリーム ID に既に送受信の状態や QPACK ブロック状態を持つ
+    /// ストリームがある場合は、`ConnectionError(StreamCreationError)` を返し、
+    /// 接続を恒久エラー状態にする。この場合は接続を破棄する。QUIC ストリームを開いた直後に空の
+    /// `feed_stream(stream_id, &[], false)` で登録したストリームは、受信状態を
+    /// 持たないため同じ ID で置き換える。
     pub fn send_request(&mut self, headers: &[Header], fin: bool) -> Result<u64, Error> {
         self.inner.send_request(headers, fin)
     }
