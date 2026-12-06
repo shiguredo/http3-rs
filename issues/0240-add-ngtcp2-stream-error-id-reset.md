@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/add-ngtcp2-stream-error-id-reset
 - Polished: {YYYY-MM-DD}
-- Deps-Open: 0237
+- Deps-Closed: 0237
 
 ## 目的
 
