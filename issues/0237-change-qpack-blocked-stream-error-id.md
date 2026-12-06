@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/change-qpack-blocked-stream-error-id
 - Polished: 2026-12-06
-- Deps-Open: 0236
+- Deps-Closed: 0236
 
 ## 目的
 
