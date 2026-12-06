@@ -1237,7 +1237,7 @@ impl Connection {
     /// QPACK エンコーダーストリームを処理
     ///
     /// 動的テーブルの更新のみ行う。ブロック中ストリームの再デコードは
-    /// `drain_events()` で遅延実行する。イベントキューモデルでは
+    /// `poll_event()` / `drain_events()` で遅延実行する。イベントキューモデルでは
     /// エンコーダーストリーム処理時にクロスストリームのイベントを生成すると、
     /// 意図しない呼び出し元がイベントを消費するリスクがあるため。
     fn process_encoder_stream(&mut self) -> Result<(), Error> {
@@ -1251,13 +1251,18 @@ impl Connection {
         Ok(())
     }
 
-    /// ブロックされているストリームの再デコードを試みる (RFC 9204 Section 2.1.2)
+    /// ブロックされているストリームの再デコードを試みる
+    /// (RFC 9204 Section 2.1.2 / Section 2.2.1)
     ///
     /// ricnt (Required Insert Count) 順でブロック解除を試みる (nghttp3 方式)
     ///
     /// ricnt が小さいストリームから順にデコードを試み、ricnt > 現在の Insert Count の
     /// ストリームに到達した時点で打ち切る。デコードに成功したストリームはフラグを解除し、
     /// ストリームの内部バッファに残っている後続フレームを `process_stream_frames` で処理する。
+    ///
+    /// ストリームエラーを返した場合、まだ処理していない解除可能なエントリは
+    /// `blocked_by_ricnt` に残り、次回の `poll_event` / `drain_events` で処理される。
+    /// エラーになったストリームのエントリは再登録しない。接続エラーは即座に返す。
     fn retry_blocked_streams(&mut self) -> Result<(), Error> {
         if self.blocked_by_ricnt.is_empty() {
             return Ok(());
@@ -1277,18 +1282,22 @@ impl Connection {
             return Ok(());
         }
 
-        // BTreeSet から除去
-        for entry in &unblockable {
-            self.blocked_by_ricnt.remove(entry);
-        }
+        // 解除可能なエントリをまとめて削除すると、途中のストリームエラーで
+        // 残りのストリームが blocked_by_ricnt から消えたまま解除されなくなる。
+        // 各エントリを処理する直前に削除し、エラー時は未処理分を次回の retry に残す。
+        for &(ricnt, stream_id) in &unblockable {
+            self.blocked_by_ricnt.remove(&(ricnt, stream_id));
 
-        for &(_, stream_id) in &unblockable {
             // ストリームからブロック中のヘッダーを取り出す
+            // blocked_by_ricnt と RequestStream のブロック状態は対で管理する。
+            // ここで None になるのは不変条件が破れた場合だけであり、その場合は
+            // ブロック状態を解除してから残りの処理を続ける。
             let Some((encoded, is_trailer)) = self
                 .streams
                 .get_mut(&stream_id)
                 .and_then(|s| s.take_qpack_blocked_header())
             else {
+                self.clear_qpack_blocked(stream_id);
                 continue;
             };
 
@@ -1610,7 +1619,7 @@ impl Connection {
     ///
     /// QPACK ブロック中のストリームはフレーム解析を停止し、
     /// 受信データをストリームの内部バッファに保持する。
-    /// ブロック解除は `retry_blocked_streams()` (drain_events 経由) で行う。
+    /// ブロック解除は `retry_blocked_streams()` (`poll_event` / `drain_events` 経由) で行う。
     fn handle_bidirectional_stream(
         &mut self,
         stream_id: u64,
@@ -1951,6 +1960,10 @@ impl Connection {
     ///
     /// QPACK ブロック中のストリームがある場合、動的テーブルの更新状況に基づいて
     /// ブロック解除を試みる。
+    ///
+    /// ストリームエラーを返した場合、接続は継続する。まだ処理していない
+    /// ブロック中ストリームは次回の呼び出しで処理される。エラー時は
+    /// イベントを取り出さない。
     pub fn poll_event(&mut self) -> Result<Option<Event>, Error> {
         let result = (|| {
             self.check_error_state()?;
@@ -1968,6 +1981,10 @@ impl Connection {
     /// QPACK ブロック中のストリームがある場合、動的テーブルの更新状況に基づいて
     /// ブロック解除を試みる。これにより `feed_stream()` がクロスストリームの
     /// イベントを生成しないことを保証する。
+    ///
+    /// ストリームエラーを返した場合、接続は継続する。まだ処理していない
+    /// ブロック中ストリームは次回の呼び出しで処理される。エラー時は
+    /// イベントを drain しない。
     pub fn drain_events(&mut self) -> Result<Vec<Event>, Error> {
         let result = (|| {
             self.check_error_state()?;
@@ -2922,6 +2939,158 @@ mod tests {
         assert!(
             conn.blocked_by_ricnt.contains(&(1, 0)),
             "STOP_SENDING 後も受信方向のブロック状態を保持すること"
+        );
+    }
+
+    #[test]
+    fn test_qpack_blocked_stream_error_keeps_other_unblockable_streams() {
+        // feed_stream を経由せず、ブロック中のストリームを内部状態として直接構築する。
+        // 同じ挿入で解除可能な 2 本のストリームを用意する。
+        // (ricnt, stream_id) 昇順で先頭のストリーム 0 を malformed にする。
+        // ストリーム 0 のストリームエラーで retry を抜けても、ストリーム 4 は
+        // blocked_by_ricnt に残り、次の drain_events で解除されること。
+        let mut conn = Connection::server(Settings::default());
+        conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
+        conn.qpack_dynamic_decoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+        conn.qpack_dynamic_decoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        // 同じ動的テーブルエントリを参照するフィールドセクションを 2 本作る。
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        encoder.set_max_table_capacity(4096);
+        encoder.set_peer_max_blocked_streams(100);
+        encoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+        encoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        let malformed_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/one").expect("テスト用ヘッダーの構築に成功すること"),
+            // 疑似ヘッダーの重複は malformed (RFC 9114 Section 4.3.1 / 4.1.2)
+            Header::new(b":path", b"/two").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut malformed_buf = vec![0u8; 4096];
+        let malformed_len = encoder
+            .encode(&mut malformed_buf, &malformed_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "malformed なブロックは動的テーブルを参照すること"
+        );
+
+        let valid_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/valid").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut valid_buf = vec![0u8; 4096];
+        let valid_len = encoder
+            .encode(&mut valid_buf, &valid_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "有効なブロックも同じ動的テーブルを参照すること"
+        );
+
+        malformed_buf.truncate(malformed_len);
+        valid_buf.truncate(valid_len);
+
+        let mut malformed_stream = RequestStream::new(0, Role::Server);
+        malformed_stream.set_qpack_blocked(true, 1, Some((malformed_buf, false)));
+        conn.streams.insert(0, malformed_stream);
+        conn.blocked_by_ricnt.insert((1, 0));
+
+        let mut valid_stream = RequestStream::new(4, Role::Server);
+        valid_stream.set_qpack_blocked(true, 1, Some((valid_buf, false)));
+        conn.streams.insert(4, valid_stream);
+        conn.blocked_by_ricnt.insert((1, 4));
+
+        let error = conn
+            .poll_event()
+            .expect_err("malformed なヘッダーはストリームエラーになること");
+        assert!(
+            matches!(error, Error::StreamError(ErrorCode::MessageError)),
+            "malformed なヘッダーは H3_MESSAGE_ERROR になること: {error:?}"
+        );
+        assert!(
+            !conn.blocked_by_ricnt.contains(&(1, 0)),
+            "エラーになったストリームは blocked_by_ricnt から除去されること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "後続の解除可能なストリームは blocked_by_ricnt に残ること"
+        );
+        assert!(
+            conn.streams
+                .get(&4)
+                .expect("後続のストリームが存在すること")
+                .is_qpack_blocked(),
+            "後続のストリームはブロック状態のまま残ること"
+        );
+        assert!(
+            !conn
+                .streams
+                .get(&0)
+                .expect("エラーになったストリームが存在すること")
+                .is_qpack_blocked(),
+            "エラーになったストリームのブロック状態が解除されること"
+        );
+
+        let events = conn
+            .drain_events()
+            .expect("後続のストリームの解除イベントを取得できること");
+        assert_eq!(
+            events.len(),
+            valid_headers.len() + 2,
+            "後続ストリームのヘッダーイベントだけを返すこと: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.stream_id() == Some(4)),
+            "後続ストリーム以外のイベントを返さないこと: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::HeadersBegin { stream_id: 4 })),
+            "後続のストリームのヘッダー受信開始を通知すること: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Header { stream_id: 4, name, .. } if name == b"x-test"
+            )),
+            "後続のストリームのヘッダーを通知すること: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::HeadersEnd { stream_id: 4 })),
+            "後続のストリームのヘッダー受信完了を通知すること: {events:?}"
+        );
+        assert!(
+            conn.blocked_by_ricnt.is_empty(),
+            "解除されたストリームのエントリが残らないこと"
+        );
+        assert!(
+            !conn
+                .streams
+                .get(&4)
+                .expect("後続のストリームが存在すること")
+                .is_qpack_blocked(),
+            "後続のストリームのブロック状態が解除されること"
         );
     }
 
