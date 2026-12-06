@@ -1,7 +1,7 @@
 # QPACK のブロック解除でストリームエラーが起きたとき、ほかの解除可能なストリームを取り残す
 
 - Created: 2026-12-06
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-06
 - Branch: feature/fix-qpack-blocked-stream-stranded
 - Polished: 2026-12-06
 
@@ -74,3 +74,27 @@
 
 - 0237: QPACK のブロック解除で検出したストリームエラーにストリーム ID を付けて返す。
   本 issue の per-entry removal を前提に、エラーを ID 付きで返す。
+
+## 解決方法
+
+`Connection::retry_blocked_streams` の解除可能エントリの削除を、ループ前の一括削除から
+各エントリの処理直前の削除に変更した。これにより、あるストリームのストリームエラーで
+早期リターンしても、未処理の解除可能エントリは `blocked_by_ricnt` に残り、次回の
+`poll_event` / `drain_events` で処理される。
+
+- `retry_blocked_streams` の doc に、エラー時の未処理エントリの扱い、
+  エラーになったストリームのエントリを再登録しないこと、接続エラーは即座に返すことを追加した。
+- `take_qpack_blocked_header` が None になる不変条件破れでは、`clear_qpack_blocked` で
+  ブロック状態を解除してから残りの処理を続ける。
+- `process_encoder_stream` / `handle_bidirectional_stream` / `poll_event` / `drain_events` の
+  doc を、`poll_event` / `drain_events` 経由のブロック解除とストリームエラー後の継続に
+  合わせて更新した。
+- 回帰テスト `test_qpack_blocked_stream_error_keeps_other_unblockable_streams` を追加した。
+  同じ挿入で解除可能な 2 本のストリームを用意し、`(ricnt, stream_id)` 昇順で先頭を
+  malformed にして `poll_event` が `Error::StreamError(ErrorCode::MessageError)` を返した後、
+  2 本目が `blocked_by_ricnt` に残り、次の `drain_events` で 2 本目のヘッダーイベント列が
+  返ることを確認する。
+- 検証は `cargo test --workspace --exclude interop_h3 --exclude interop_wt`、
+  `cargo fmt --all -- --check`、
+  `cargo clippy --workspace --all-targets -- -D warnings` で行った。
+- `CODEBASE.md` の指示により `CHANGES.md` は更新していない。
