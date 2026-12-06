@@ -1,7 +1,7 @@
 # QPACK のブロック解除で検出したストリームエラーにストリーム ID を付けて返す
 
 - Created: 2026-12-06
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-06
 - Branch: feature/change-qpack-blocked-stream-error-id
 - Polished: 2026-12-06
 - Deps-Closed: 0236
@@ -87,8 +87,8 @@ RESET_STREAM / STOP_SENDING で処理できるが、`poll_event` 経由のブロ
 
 - 接続 A で、ブロックされた malformed HEADERS が解除されたとき、`poll_event` が
   `StreamErrorWithId { stream_id, error_code: MessageError }` を返す。
-- 接続 B で、同じくブロックされた malformed HEADERS が解除されたとき、
-  `drain_events` が同じストリーム ID の `StreamErrorWithId` を返す。
+- 接続 B で、ブロックされた malformed HEADERS（または解除後の malformed Trailers）が
+  解除されたとき、`drain_events` が同じストリーム ID の `StreamErrorWithId` を返す。
   エラーは one-shot のため、`poll_event` と `drain_events` は別々の接続で検証する。
 - ブロックされた HEADERS の解除後、バッファ済みの DATA と malformed な Trailers を
   処理するシナリオで、エラー前に積まれた `HeadersBegin` / `Header` / `HeadersEnd` /
@@ -147,3 +147,34 @@ canary のため許容する。既存の `StreamError(ErrorCode)` は残す。
 - 0192: `tokio-s2n-quic` の `drain_events` が `StreamError` を返した場合の RESET_STREAM 送出方針。
   本 issue でストリーム ID が返るようになるため、0192 で発生源を判別できるようになる
 - `tokio-ngtcp2` の ID ベースの RESET_STREAM 送信は、本 issue の完了後に別 issue で扱う
+
+## 解決方法
+
+- `Error::StreamErrorWithId { stream_id, error_code }` を追加した。`Display` は
+  `stream error (stream N): H3_...` の形式にした。
+- `Connection::retry_blocked_streams` の `validate_content_length` /
+  `emit_header_events` / `process_stream_frames` のストリームエラーを
+  `stream_error_with_id` で ID 付きに変換する。エラー対象ストリームの
+  `HeadersBegin` / `Header` / `HeadersEnd` / `Data` / `StreamEnd` をイベントキューから
+  除去し、他ストリームと `WebTransport` イベントは保持する。
+- `poll_event` / `drain_events` の doc に、返された `stream_id` と `error_code` で
+  `stream_reset(stream_id, error_code.code(), 0)` を呼び、破棄後に再取得すること、
+  破棄済み ID を `feed_stream` に渡さないことを明記した。
+- `stream_reset` の doc に、ローカル破棄にも使うこと、`final_size` は 0 とすること、
+  要求 / 応答ストリームで同じ ID を複数回呼ぶと複数回 `Event::StreamReset` を積むこと、
+  登録済み WebTransport では別イベントになり、deferred / 終了済み / バッファ済みでは
+  通知されないことを明記した。
+- 0236 の回帰テストを `StreamErrorWithId` に更新した。ほかに、poll / drain 別接続、
+  malformed Trailers 後のイベント除去、他ストリーム / WebTransport イベント保持、
+  StreamEnd 除去、`stream_reset` の通知、content-length 不一致（stream 4）、
+  `tokio-ngtcp2` の分類、`tokio-s2n-quic` の ID 一致時 reset をテストした。
+- `tokio-ngtcp2::Error::is_stream_error` は `StreamErrorWithId` も true にした。
+  `tokio-s2n-quic` の `reset_stream_on_stream_error` は、`StreamErrorWithId` の
+  `stream_id` が送信ストリームと一致する場合だけ reset するようにした。WT の
+  H3_MESSAGE_ERROR 分岐も対象 ID で判定する。
+- `retry_blocked_streams` 内の到達不能な content-length 再検証を削除し、検証を
+  `process_stream_frames` の StreamEnd 経路に一本化した。削除はレビューで到達不能と
+  確認した。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
+- 実際の RESET_STREAM 送出（`tokio-ngtcp2` / `tokio-s2n-quic` の ID ベース）は
+  0240 / 0192 で扱う。`feed_stream` の cross-stream エラーは本 issue の対象外。

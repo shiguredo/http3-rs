@@ -83,6 +83,10 @@ impl ServerConnection {
     }
 
     /// イベントを取得
+    ///
+    /// `Connection::poll_event` と同じ契約。ストリームエラーは
+    /// `StreamErrorWithId` として返り、呼び出し側は対象ストリームを
+    /// `stream_reset` で破棄する。
     pub fn poll_event(&mut self) -> Result<Option<Event>, Error> {
         self.inner.poll_event()
     }
@@ -90,6 +94,7 @@ impl ServerConnection {
     /// イベントキューの全イベントを取り出す
     ///
     /// キュー内の全イベントを `Vec` として返し、キューを空にする。
+    /// `Connection::drain_events` と同じ契約。
     pub fn drain_events(&mut self) -> Result<Vec<Event>, Error> {
         self.inner.drain_events()
     }
@@ -191,6 +196,8 @@ impl ServerConnection {
     }
 
     /// ストリームをリセット (RESET_STREAM)
+    ///
+    /// ローカル検出の破棄にも使う。`Connection::stream_reset` の契約を参照。
     pub fn stream_reset(
         &mut self,
         stream_id: u64,

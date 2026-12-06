@@ -36,24 +36,56 @@ pub(crate) fn classify_uni_recv(
 
 /// ストリームレベルのエラーを RESET_STREAM でピアに伝える
 ///
-/// `StreamError` はストリーム単位のエラーであり、接続を維持したまま該当
-/// ストリームを RESET_STREAM で閉じる必要がある (RFC 9114 Section 8 /
+/// `StreamError` / `StreamErrorWithId` はストリーム単位のエラーであり、
+/// 接続を維持したまま該当ストリームを RESET_STREAM で閉じる必要がある
+/// (RFC 9114 Section 8 /
 /// draft-ietf-webtrans-http3-16 Section 6)。それ以外のエラー (接続エラー等) は
 /// 変換しない。
+///
+/// `StreamErrorWithId` は対象ストリームが `send_stream` と一致する場合だけ
+/// RESET_STREAM を送る。他ストリームのエラーで誤ってこのストリームを
+/// リセットしないため。
 ///
 /// RESET_STREAM の送信失敗は無視する (ストリームが既に閉じている等のため)。
 pub(crate) fn reset_stream_on_stream_error(
     send_stream: &mut s2n_quic::stream::SendStream,
     err: &crate::Error,
 ) {
-    if let crate::Error::Http3(shiguredo_http3::Error::StreamError(code)) = err {
-        // H3 エラーコードは全て 2^62 未満 (RFC 9114 Section 8.1 の Error Code
-        // registry は 62-bit space / RFC 9000 Section 16 の VarInt 値域内) のため
-        // application::Error::new は常に成功する
-        let error = s2n_quic::application::Error::new(code.code())
-            .expect("H3 error code fits in VarInt range");
-        let _ = send_stream.reset(error);
+    let Some(code) = reset_error_code(err, send_stream.id()) else {
+        return;
+    };
+    // H3 エラーコードは全て 2^62 未満 (RFC 9114 Section 8.1 の Error Code
+    // registry は 62-bit space / RFC 9000 Section 16 の VarInt 値域内) のため
+    // application::Error::new は常に成功する
+    let error =
+        s2n_quic::application::Error::new(code.code()).expect("H3 error code fits in VarInt range");
+    let _ = send_stream.reset(error);
+}
+
+/// RESET_STREAM に使用するストリームエラーコードを返す
+///
+/// `StreamErrorWithId` は `stream_id` が一致する場合だけ対象にする。
+/// `StreamError` は呼び出し元のストリームのエラーとして扱うため `stream_id` を見ない。
+fn reset_error_code(err: &crate::Error, stream_id: u64) -> Option<shiguredo_http3::ErrorCode> {
+    match err {
+        crate::Error::Http3(shiguredo_http3::Error::StreamError(code)) => Some(*code),
+        crate::Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: error_stream_id,
+            error_code,
+        }) if *error_stream_id == stream_id => Some(*error_code),
+        _ => None,
     }
+}
+
+/// メッセージエラーが指定ストリームのものかどうか
+///
+/// `StreamError` は呼び出し元のストリームのエラーとして扱う。
+/// `StreamErrorWithId` は `stream_id` が一致する場合だけ true を返す。
+pub(crate) fn is_message_error_for_stream(err: &crate::Error, stream_id: u64) -> bool {
+    matches!(
+        reset_error_code(err, stream_id),
+        Some(shiguredo_http3::ErrorCode::MessageError)
+    )
 }
 
 #[cfg(test)]
@@ -95,5 +127,57 @@ mod tests {
         // ConnectionError 以外の StreamReset でないエラーも同様に伝達しない
         let err = s2n_quic::stream::Error::non_readable();
         assert_eq!(classify_uni_recv(Err(err)), UniRecvAction::Ignore);
+    }
+
+    #[test]
+    fn test_reset_error_code_matches_stream() {
+        // StreamError は呼び出し元のストリームのエラーとして扱う
+        let stream_error = crate::Error::Http3(shiguredo_http3::Error::StreamError(
+            shiguredo_http3::ErrorCode::MessageError,
+        ));
+        assert_eq!(
+            reset_error_code(&stream_error, 4),
+            Some(shiguredo_http3::ErrorCode::MessageError)
+        );
+
+        // StreamErrorWithId は対象ストリームが一致する場合だけ対象にする
+        let stream_error_with_id = crate::Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: shiguredo_http3::ErrorCode::MessageError,
+        });
+        assert_eq!(
+            reset_error_code(&stream_error_with_id, 4),
+            Some(shiguredo_http3::ErrorCode::MessageError)
+        );
+        assert_eq!(reset_error_code(&stream_error_with_id, 0), None);
+
+        // 接続エラーは対象にしない
+        let connection_error = crate::Error::Http3(shiguredo_http3::Error::ConnectionError(
+            shiguredo_http3::ErrorCode::FrameUnexpected,
+        ));
+        assert_eq!(reset_error_code(&connection_error, 4), None);
+    }
+
+    #[test]
+    fn test_is_message_error_for_stream() {
+        // StreamError(MessageError) は呼び出し元のストリームのエラーとして扱う
+        let stream_error = crate::Error::Http3(shiguredo_http3::Error::StreamError(
+            shiguredo_http3::ErrorCode::MessageError,
+        ));
+        assert!(is_message_error_for_stream(&stream_error, 4));
+
+        // StreamErrorWithId は対象ストリームが一致する場合だけ true
+        let stream_error_with_id = crate::Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: shiguredo_http3::ErrorCode::MessageError,
+        });
+        assert!(is_message_error_for_stream(&stream_error_with_id, 4));
+        assert!(!is_message_error_for_stream(&stream_error_with_id, 0));
+
+        // メッセージエラー以外は対象外
+        let other_error = crate::Error::Http3(shiguredo_http3::Error::StreamError(
+            shiguredo_http3::ErrorCode::FrameUnexpected,
+        ));
+        assert!(!is_message_error_for_stream(&other_error, 4));
     }
 }

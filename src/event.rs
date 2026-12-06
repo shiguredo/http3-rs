@@ -258,7 +258,13 @@ pub enum Event {
         /// ストリーム ID
         stream_id: u64,
     },
-    /// ストリームリセット (RESET_STREAM 受信)
+    /// ストリームリセット (RESET_STREAM 受信またはローカル検出の破棄)
+    ///
+    /// ローカル検出の破棄で `Connection::stream_reset` を呼んだ場合も発行される。
+    /// 登録済みの WebTransport の CONNECT / データストリームでは
+    /// `WebTransportEvent::SessionClosed` / `WebTransportEvent::StreamReset` が
+    /// 発行され、このイベントは発行されない。deferred 中の CONNECT、終了済み
+    /// セッション、バッファ済みストリームではどちらも発行されない。
     StreamReset {
         /// ストリーム ID
         stream_id: u64,

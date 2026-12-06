@@ -93,6 +93,10 @@ while let Some(event) = conn.poll_event()? {
 }
 ```
 
+`poll_event` / `drain_events` が `Error::StreamErrorWithId` を返した場合は、返された
+`stream_id` と `error_code` で `stream_reset(stream_id, error_code.code(), 0)` を呼び、
+その後イベント取得を再開してください。
+
 ### QPACK エンコード/デコード
 
 ```rust
@@ -197,12 +201,18 @@ session.drain();
 - `HeadersEnd` - ヘッダー受信完了
 - `Data` - データ受信
 - `StreamEnd` - ストリーム終了
-- `StreamReset` - ストリームリセット (RESET_STREAM 受信)
+- `StreamReset` - ストリームリセット (RESET_STREAM 受信またはローカル検出の破棄)
 - `StopSending` - 送信停止要求 (STOP_SENDING 受信)
 - `GoawayReceived` - GOAWAY 受信
 - `WebTransport` - WebTransport 関連イベント (`WebTransportEvent` にネスト)
 
 接続エラーはイベントとしては通知されず、`poll_event` の `Err` として返ります。
+
+ストリームエラーは `poll_event` / `drain_events` の `Err` として返る場合があり、
+`Error::StreamErrorWithId` は対象ストリーム ID を含みます。接続は継続するため、
+呼び出し側は返された `stream_id` と `error_code` で
+`stream_reset(stream_id, error_code.code(), 0)` を呼び、破棄後に再度
+`poll_event` / `drain_events` を呼び出してください。
 
 ### 未実装機能
 

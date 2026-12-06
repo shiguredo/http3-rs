@@ -133,6 +133,22 @@ pub enum Error {
     ConnectionError(ErrorCode),
     /// ストリームエラー (ストリームをリセットすべき)
     StreamError(ErrorCode),
+    /// 受信データに起因するストリームエラー (ストリームをリセットすべき)
+    ///
+    /// QPACK のブロック解除など、状態機械が非同期に検出したストリームエラーで、
+    /// `poll_event` / `drain_events` の QPACK ブロック解除経路で、対象ストリーム ID が
+    /// 分かる場合に返る。`feed_stream` の戻り値は従来どおり [`Self::StreamError`] の
+    /// ままで、別ストリーム由来のエラーは本 variant の対象外。
+    ///
+    /// RFC 9114 Section 4.1.2 は malformed な要求 / 応答を H3_MESSAGE_ERROR の
+    /// ストリームエラーとして扱うことを MUST とする。接続は継続し、呼び出し側は
+    /// 返された `stream_id` を `Connection::stream_reset` で破棄する。
+    StreamErrorWithId {
+        /// 対象ストリーム ID
+        stream_id: u64,
+        /// HTTP/3 のストリームエラーコード
+        error_code: ErrorCode,
+    },
     /// ストリームが見つからない
     StreamNotFound(u64),
     /// ストリームがクローズ済み
@@ -208,6 +224,10 @@ impl fmt::Display for Error {
         match self {
             Self::ConnectionError(code) => write!(f, "connection error: {code}"),
             Self::StreamError(code) => write!(f, "stream error: {code}"),
+            Self::StreamErrorWithId {
+                stream_id,
+                error_code,
+            } => write!(f, "stream error (stream {stream_id}): {error_code}"),
             Self::StreamNotFound(id) => write!(f, "stream not found: {id}"),
             Self::StreamClosed(id) => write!(f, "stream closed: {id}"),
             Self::FrameDecode(e) => write!(f, "frame decode error: {e}"),
@@ -404,5 +424,12 @@ mod tests {
     fn test_error_display() {
         let e = Error::ConnectionError(ErrorCode::FrameError);
         assert_eq!(format!("{e}"), "connection error: H3_FRAME_ERROR");
+
+        // ストリーム ID 付きのストリームエラーは対象ストリームを含めて表示する
+        let e = Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: ErrorCode::MessageError,
+        };
+        assert_eq!(format!("{e}"), "stream error (stream 4): H3_MESSAGE_ERROR");
     }
 }

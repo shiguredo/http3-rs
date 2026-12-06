@@ -23,8 +23,8 @@ pub enum Error {
     Quic(shiguredo_ngtcp2_tokio::Error),
     /// HTTP/3 層 (shiguredo_http3) のエラー
     ///
-    /// `shiguredo_http3::Error::StreamError` は該当ストリームのみの問題であり、
-    /// 接続を維持したまま呼び出し元に返される。
+    /// `shiguredo_http3::Error::StreamError` / `StreamErrorWithId` は該当ストリームのみの
+    /// 問題であり、接続を維持したまま呼び出し元に返される。
     Http3(shiguredo_http3::Error),
     /// 操作がタイムアウトした
     Timeout,
@@ -81,7 +81,13 @@ impl Error {
     /// ならない (RFC 9114 Section 8.1)。接続エラー (`ConnectionError`) や QUIC 層の
     /// エラーは接続が回復不能なため `false` を返す。
     pub(crate) fn is_stream_error(&self) -> bool {
-        matches!(self, Self::Http3(shiguredo_http3::Error::StreamError(_)))
+        matches!(
+            self,
+            Self::Http3(
+                shiguredo_http3::Error::StreamError(_)
+                    | shiguredo_http3::Error::StreamErrorWithId { .. }
+            )
+        )
     }
 }
 
@@ -101,6 +107,16 @@ mod tests {
         assert!(
             stream_error.is_stream_error(),
             "StreamError は接続を閉じない対象であること"
+        );
+
+        // ストリーム ID 付きのストリームエラーも接続を閉じない対象であること
+        let stream_error_with_id = Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: shiguredo_http3::ErrorCode::MessageError,
+        });
+        assert!(
+            stream_error_with_id.is_stream_error(),
+            "StreamErrorWithId は接続を閉じない対象であること"
         );
 
         // HTTP/3 の接続エラーは接続を閉じる対象であること
