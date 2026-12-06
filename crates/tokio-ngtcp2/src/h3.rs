@@ -549,8 +549,8 @@ impl H3State {
             }
         }
         // QPACK ブロック解除などで発生したストリームエラーも、接続を閉じる根拠に
-        // しない。該当ストリームはこの API では特定できないため、接続を維持した
-        // まま呼び出し元へエラーを返す。
+        // しない。対象ストリームが分かる場合は ID 付きエラーとして保持し、
+        // 呼び出し元が対象ストリームを特定できるようにする。
         match self.conn.drain_events() {
             Ok(events) => {
                 for event in events {
@@ -623,6 +623,37 @@ mod tests {
         assert!(
             queued.is_stream_error(),
             "取り出したエラーがストリームエラーであること"
+        );
+        assert!(
+            state.take_stream_error().is_none(),
+            "取り出した後に保持領域が空になること"
+        );
+    }
+
+    #[test]
+    fn test_record_error_keeps_stream_error_with_id() {
+        // ストリーム ID 付きのストリームエラーも接続を維持したまま保持されること
+        let mut state = H3State::new_client(Settings::default());
+        let error = Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: shiguredo_http3::ErrorCode::MessageError,
+        });
+        state
+            .record_error(error)
+            .expect("ストリームエラーは呼び出し元へ返さないこと");
+
+        let queued = state
+            .take_stream_error()
+            .expect("保持したストリームエラーを取り出せること");
+        assert!(
+            matches!(
+                queued,
+                Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+                    stream_id: 4,
+                    error_code: shiguredo_http3::ErrorCode::MessageError
+                })
+            ),
+            "取り出したエラーがストリーム ID 付きのストリームエラーであること"
         );
         assert!(
             state.take_stream_error().is_none(),

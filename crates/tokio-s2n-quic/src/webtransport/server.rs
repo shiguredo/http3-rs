@@ -21,8 +21,8 @@ use super::session::{
     synthesized_session_closed, terminate_with_flow_control_error,
 };
 use crate::config::ServerConfig;
-use crate::internal::classify_uni_recv;
 use crate::internal::connection_state::ServerConnectionState;
+use crate::internal::{classify_uni_recv, is_message_error_for_stream};
 
 /// WebTransport サーバー
 pub struct WtServer {
@@ -714,12 +714,7 @@ async fn run_server_connect_recv_task_inner(
             Err(err) => {
                 // WT_CLOSE_SESSION 後の追加データは H3_MESSAGE_ERROR で reset する
                 // (draft-ietf-webtrans-http3-16 Section 6 の MUST)。
-                if matches!(
-                    &err,
-                    crate::Error::Http3(shiguredo_http3::Error::StreamError(
-                        shiguredo_http3::ErrorCode::MessageError
-                    ))
-                ) {
+                if is_message_error_for_stream(&err, session_id) {
                     let _ = connect_tx.send(ConnectCommand::Reset {
                         error_code: shiguredo_http3::ErrorCode::MessageError.code(),
                     });
