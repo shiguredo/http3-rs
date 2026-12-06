@@ -4,7 +4,7 @@
 //! ストリームデータを QUIC に書き戻す。クライアントとサーバーで共通の処理を
 //! ここに集約する。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use shiguredo_http3::webtransport::DraftVersion;
@@ -56,6 +56,15 @@ impl QuicConnectionRef<'_> {
         match self {
             Self::Client(conn) => conn.reset_stream(stream_id, error_code)?,
             Self::Server(conn) => conn.reset_stream(stream_id, error_code)?,
+        }
+        Ok(())
+    }
+
+    /// 受信方向の読み取りを中断する (STOP_SENDING)
+    pub(crate) fn stop_sending(&mut self, stream_id: StreamId, error_code: u64) -> Result<()> {
+        match self {
+            Self::Client(conn) => conn.stop_sending(stream_id, error_code)?,
+            Self::Server(conn) => conn.stop_sending(stream_id, error_code)?,
         }
         Ok(())
     }
@@ -273,6 +282,11 @@ pub(crate) struct H3State {
     /// ならない (RFC 9114 Section 8.1)。接続を破棄せず、呼び出し元の次の API
     /// 呼び出しで返すために保持する。
     stream_errors: VecDeque<Error>,
+    /// リセットして破棄したストリーム ID
+    ///
+    /// QUIC の `reset_stream` は送信方向だけを閉じるため、受信データで同じ
+    /// ストリームが再作成されないようにする。`StreamReset` の重複通知も防ぐ。
+    discarded_streams: HashSet<u64>,
 }
 
 impl H3State {
@@ -282,6 +296,7 @@ impl H3State {
             conn: H3Connection::Client(ClientConnection::new(settings)),
             events: VecDeque::new(),
             stream_errors: VecDeque::new(),
+            discarded_streams: HashSet::new(),
         }
     }
 
@@ -291,6 +306,7 @@ impl H3State {
             conn: H3Connection::Server(ServerConnection::new(settings)),
             events: VecDeque::new(),
             stream_errors: VecDeque::new(),
+            discarded_streams: HashSet::new(),
         }
     }
 
@@ -344,6 +360,23 @@ impl H3State {
     /// 接続を維持したまま保持しているストリームエラーを 1 つ取り出す
     pub(crate) fn take_stream_error(&mut self) -> Option<Error> {
         self.stream_errors.pop_front()
+    }
+
+    /// ストリームエラーが発生した対象ストリームを H3 層で破棄する
+    ///
+    /// 破棄したストリーム ID を記録し、以後の受信データと `StreamReset` を無視する。
+    fn reset_target_stream(&mut self, stream_id: u64, error_code: u64) -> Result<()> {
+        if self.discarded_streams.contains(&stream_id) {
+            return Ok(());
+        }
+        self.conn.stream_reset(stream_id, error_code, 0)?;
+        self.discarded_streams.insert(stream_id);
+        // 破棄時点で H3State.events に積まれていた HTTP メッセージイベントも
+        // アプリへ流さない。
+        let discarded = &self.discarded_streams;
+        self.events
+            .retain(|event| !should_drop_discarded_http_event(event, discarded));
+        Ok(())
     }
 
     /// 接続を維持したまま保持しているストリームエラーを警告ログに出す
@@ -482,11 +515,34 @@ impl H3State {
                 data,
                 fin,
             } => {
+                if self.discarded_streams.contains(&(stream_id as u64)) {
+                    // 破棄済みストリームでも接続レベルのフロー制御クレジットは戻す。
+                    quic.extend_max_stream_offset(stream_id, data.len() as u64);
+                    return Ok(());
+                }
                 match self.conn.feed_stream(stream_id as u64, &data, fin) {
                     Ok(()) => {}
                     // ストリームエラーは該当ストリームをリセットして接続を維持する
                     Err(shiguredo_http3::Error::StreamError(code)) => {
-                        quic.reset_stream(stream_id, code as u64)?;
+                        let error_code = code.code();
+                        if let Err(error) = quic.reset_stream(stream_id, error_code) {
+                            eprintln!(
+                                "[tokio-ngtcp2] RESET_STREAM failed for stream {stream_id}: {error}"
+                            );
+                        }
+                        if let Err(error) = quic.stop_sending(stream_id, error_code) {
+                            eprintln!(
+                                "[tokio-ngtcp2] STOP_SENDING failed for stream {stream_id}: {error}"
+                            );
+                        }
+                        quic.extend_max_stream_offset(stream_id, data.len() as u64);
+                        self.reset_target_stream(stream_id as u64, error_code)?;
+                        self.record_error(Error::Http3(
+                            shiguredo_http3::Error::StreamErrorWithId {
+                                stream_id: stream_id as u64,
+                                error_code: code,
+                            },
+                        ))?;
                         return Ok(());
                     }
                     Err(e) => return Err(e.into()),
@@ -498,6 +554,9 @@ impl H3State {
                 final_size,
                 app_error_code,
             } => {
+                if self.discarded_streams.contains(&(stream_id as u64)) {
+                    return Ok(());
+                }
                 self.conn
                     .stream_reset(stream_id as u64, app_error_code, final_size)?;
             }
@@ -548,16 +607,45 @@ impl H3State {
                 self.record_error(e)?;
             }
         }
+        if !closed {
+            self.write_pending(quic)?;
+            quic.flush().await?;
+        }
         // QPACK ブロック解除などで発生したストリームエラーも、接続を閉じる根拠に
-        // しない。対象ストリームが分かる場合は ID 付きエラーとして保持し、
-        // 呼び出し元が対象ストリームを特定できるようにする。
-        match self.conn.drain_events() {
-            Ok(events) => {
-                for event in events {
-                    self.events.push_back(event);
+        // しない。対象ストリームを RESET_STREAM と H3 の stream_reset で破棄し、
+        // ストリームエラーは呼び出し元へ通知する (RFC 9114 Section 8)。
+        loop {
+            match self.conn.drain_events() {
+                Ok(events) => {
+                    for event in events {
+                        if !should_drop_discarded_http_event(&event, &self.discarded_streams) {
+                            self.events.push_back(event);
+                        }
+                    }
+                    break;
+                }
+                Err(e) => {
+                    if let Some((stream_id, error_code)) = stream_error_reset_target(&e) {
+                        if let Err(error) = quic.reset_stream(stream_id as StreamId, error_code) {
+                            eprintln!(
+                                "[tokio-ngtcp2] RESET_STREAM failed for stream {stream_id}: {error}"
+                            );
+                        }
+                        if let Err(error) = quic.stop_sending(stream_id as StreamId, error_code) {
+                            eprintln!(
+                                "[tokio-ngtcp2] STOP_SENDING failed for stream {stream_id}: {error}"
+                            );
+                        }
+                        self.reset_target_stream(stream_id, error_code)?;
+                        self.write_pending(quic)?;
+                        quic.flush().await?;
+                        self.record_error(e)?;
+                        continue;
+                    }
+                    self.record_error(e)?;
+                    break;
                 }
             }
-            Err(e) => self.record_error(e)?,
         }
         Ok(())
     }
@@ -602,9 +690,44 @@ impl H3State {
     }
 }
 
+/// リセット対象のストリーム ID とエラーコードを取り出す
+fn stream_error_reset_target(error: &Error) -> Option<(u64, u64)> {
+    if let Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+        stream_id,
+        error_code,
+    }) = error
+    {
+        Some((*stream_id, error_code.code()))
+    } else {
+        None
+    }
+}
+
+/// 破棄済みストリームの HTTP メッセージイベントかどうか
+///
+/// `Event::StreamReset` は破棄の通知として残し、WebTransport イベントも
+/// セッション状態を運ぶため残す。
+fn should_drop_discarded_http_event(event: &Event, discarded: &HashSet<u64>) -> bool {
+    let Some(stream_id) = event.stream_id() else {
+        return false;
+    };
+    if !discarded.contains(&stream_id) {
+        return false;
+    }
+    matches!(
+        event,
+        Event::HeadersBegin { .. }
+            | Event::Header { .. }
+            | Event::HeadersEnd { .. }
+            | Event::Data { .. }
+            | Event::StreamEnd { .. }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shiguredo_http3::{QpackEncoder, WebTransportEvent};
 
     #[test]
     fn test_record_error_keeps_stream_error() {
@@ -689,6 +812,140 @@ mod tests {
         assert!(
             state.take_stream_error().is_none(),
             "HTTP/3 以外のエラーはストリームエラーとして保持しないこと"
+        );
+    }
+
+    #[test]
+    fn test_stream_error_reset_target() {
+        // StreamErrorWithId だけがリセット対象になること
+        let error = Error::Http3(shiguredo_http3::Error::StreamErrorWithId {
+            stream_id: 4,
+            error_code: shiguredo_http3::ErrorCode::MessageError,
+        });
+        assert_eq!(
+            stream_error_reset_target(&error),
+            Some((4, shiguredo_http3::ErrorCode::MessageError.code()))
+        );
+
+        let error = Error::Http3(shiguredo_http3::Error::StreamError(
+            shiguredo_http3::ErrorCode::MessageError,
+        ));
+        assert_eq!(stream_error_reset_target(&error), None);
+
+        let error = Error::Http3(shiguredo_http3::Error::ConnectionError(
+            shiguredo_http3::ErrorCode::FrameUnexpected,
+        ));
+        assert_eq!(stream_error_reset_target(&error), None);
+    }
+
+    #[test]
+    fn test_should_drop_discarded_http_events() {
+        // 破棄済みストリームの HTTP メッセージイベントだけを捨てること
+        let mut discarded = HashSet::new();
+        discarded.insert(0);
+        assert!(should_drop_discarded_http_event(
+            &Event::HeadersBegin { stream_id: 0 },
+            &discarded
+        ));
+        assert!(should_drop_discarded_http_event(
+            &Event::StreamEnd { stream_id: 0 },
+            &discarded
+        ));
+        assert!(!should_drop_discarded_http_event(
+            &Event::HeadersBegin { stream_id: 4 },
+            &discarded
+        ));
+        assert!(!should_drop_discarded_http_event(
+            &Event::StreamReset {
+                stream_id: 0,
+                error_code: 0,
+            },
+            &discarded
+        ));
+        assert!(!should_drop_discarded_http_event(
+            &Event::WebTransport(WebTransportEvent::SessionDraining { session_id: 0 }),
+            &discarded
+        ));
+    }
+
+    #[test]
+    fn test_reset_target_stream_drops_queued_http_events() {
+        // 破棄時点で H3State.events に積まれていた HTTP メッセージイベントも除去すること
+        let mut state = H3State::new_client(Settings::default());
+        state.events.push_back(Event::HeadersBegin { stream_id: 4 });
+        state.events.push_back(Event::Header {
+            stream_id: 4,
+            name: b":status".to_vec(),
+            value: b"200".to_vec(),
+            never_indexed: false,
+        });
+        state.events.push_back(Event::HeadersEnd { stream_id: 4 });
+        state.events.push_back(Event::Data {
+            stream_id: 4,
+            data: b"body".to_vec(),
+        });
+        state.events.push_back(Event::StreamEnd { stream_id: 4 });
+
+        state
+            .reset_target_stream(4, shiguredo_http3::ErrorCode::MessageError.code())
+            .expect("対象ストリームを破棄できること");
+        assert!(
+            state.events.is_empty(),
+            "破棄済みストリームの HTTP メッセージイベントが残らないこと: {:?}",
+            state.events
+        );
+    }
+
+    #[test]
+    fn test_reset_target_stream_discards_and_notifies() {
+        // 対象ストリームを H3 層で破棄し、StreamReset を通知し、ID を記録すること
+        let mut state = H3State::new_client(Settings::default());
+        let mut encoder = QpackEncoder::new();
+        let headers =
+            vec![Header::new(b":status", b"200").expect("テスト用ヘッダーの構築に成功すること")];
+        let mut block = vec![0u8; 64];
+        let block_len = encoder
+            .encode(&mut block, &headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert!(block_len < 64, "HEADERS の長さが 1 バイトに収まること");
+        let mut frame = vec![0x01, block_len as u8];
+        frame.extend_from_slice(&block[..block_len]);
+        state
+            .conn
+            .feed_stream(4, &frame, false)
+            .expect("レスポンス HEADERS の受信に成功すること");
+        let _ = state
+            .conn
+            .drain_events()
+            .expect("ヘッダーイベントを取得できること");
+
+        let error_code = shiguredo_http3::ErrorCode::MessageError.code();
+        state
+            .reset_target_stream(4, error_code)
+            .expect("対象ストリームを破棄できること");
+        assert!(
+            state.discarded_streams.contains(&4),
+            "破棄したストリーム ID が記録されること"
+        );
+        let events = state
+            .conn
+            .drain_events()
+            .expect("StreamReset を取得できること");
+        let reset_count = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::StreamReset {
+                        stream_id: 4,
+                        error_code: code,
+                    } if *code == error_code
+                )
+            })
+            .count();
+        assert_eq!(
+            reset_count, 1,
+            "対象ストリームの StreamReset が 1 度だけ通知されること: {events:?}"
         );
     }
 }

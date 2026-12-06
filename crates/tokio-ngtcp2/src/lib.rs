@@ -89,6 +89,19 @@ impl Error {
             )
         )
     }
+
+    /// 破棄済み・クローズ済みストリームへの操作エラーかどうか
+    ///
+    /// ピアの RESET_STREAM やローカル破棄の後に応答を送ろうとした場合に返る。
+    /// 接続全体を閉じる根拠にはしない。
+    pub(crate) fn is_closed_stream_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Http3(
+                shiguredo_http3::Error::StreamNotFound(_) | shiguredo_http3::Error::StreamClosed(_)
+            )
+        )
+    }
 }
 
 /// このクレートの結果型
@@ -117,6 +130,17 @@ mod tests {
         assert!(
             stream_error_with_id.is_stream_error(),
             "StreamErrorWithId は接続を閉じない対象であること"
+        );
+
+        let closed_stream_error = Error::Http3(shiguredo_http3::Error::StreamNotFound(4));
+        assert!(
+            closed_stream_error.is_closed_stream_error(),
+            "StreamNotFound は閉じたストリームのエラーであること"
+        );
+        let stream_closed = Error::Http3(shiguredo_http3::Error::StreamClosed(4));
+        assert!(
+            stream_closed.is_closed_stream_error(),
+            "StreamClosed は閉じたストリームのエラーであること"
         );
 
         // HTTP/3 の接続エラーは接続を閉じる対象であること

@@ -552,7 +552,7 @@ where
                         // 応答送信時のストリームエラーは該当ストリームだけの問題であり、
                         // 接続全体を閉じる根拠にしない
                         if let Err(e) = state.h3.send_response(stream_id, &response, false) {
-                            if e.is_stream_error() {
+                            if e.is_stream_error() || e.is_closed_stream_error() {
                                 eprintln!(
                                     "[tokio-ngtcp2 server] HTTP/3 stream error on CONNECT response (connection kept): {e}"
                                 );
