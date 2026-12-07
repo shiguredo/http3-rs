@@ -6113,6 +6113,7 @@ mod tests {
         let Event::WebTransport(WebTransportEvent::SessionClosed {
             session_id,
             reset_streams,
+            stop_sending_streams,
             ..
         }) = event
         else {
@@ -6128,22 +6129,83 @@ mod tests {
             entry.reliable_size, 3,
             "uni header (UNI_TYPE 2B + session_id 1B) 長と一致すること"
         );
+        // ローカル開始 uni は受信方向がないため STOP_SENDING 対象に含まれない
+        // (RFC 9000 Section 19.5)。
+        assert!(
+            !stop_sending_streams.contains(&7),
+            "ローカル開始 uni は STOP_SENDING 対象に含まれないこと: {stop_sending_streams:?}"
+        );
     }
 
     #[test]
-    fn test_wt_session_closed_event_carries_reliable_sizes() {
-        // CONNECT stream RESET によるセッション終了時、関連 WT データストリームの
-        // reliable_size が stream header 長と一致していることを検証する
-        // (draft-ietf-webtrans-http3-15 Section 6 / Section 4.4 / Section 5.4)
+    fn test_wt_session_closed_event_local_bidi_is_reset_and_stop_sending() {
+        // ローカル開始 bidi は送信方向と受信方向の両方があるため、
+        // RESET_STREAM_AT と STOP_SENDING の両方の対象になる。reliable_size には
+        // ローカルが送信した WT ヘッダー長を使う
+        // (draft-ietf-webtrans-http3-17 Section 4.3 / Section 4.4 / Section 6)。
+        let mut server = make_server_with_established_wt_session(0);
+        server
+            .register_local_wt_stream(0, 1)
+            .expect("ローカル bidi の登録に成功すること");
+
+        server
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = server
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        let entry = reset_streams
+            .iter()
+            .find(|entry| entry.stream_id == 1)
+            .expect("ローカル開始 bidi が reset_streams に含まれること");
+        assert_eq!(
+            reset_streams.len(),
+            1,
+            "ローカル開始 bidi だけが RESET 対象であること: {reset_streams:?}"
+        );
+        assert_eq!(
+            entry.reliable_size, 3,
+            "bidi header (signal value 2B + session_id 1B) 長と一致すること"
+        );
+        assert!(
+            stop_sending_streams.contains(&1),
+            "ローカル開始 bidi が stop_sending_streams に含まれること: {stop_sending_streams:?}"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_peer_streams_split_by_direction() {
+        // CONNECT stream RESET によるセッション終了時、ピア開始ストリームは
+        // 送信方向と受信方向で対象が分かれる
+        // (draft-ietf-webtrans-http3-17 Section 4.3 / Section 4.4 / Section 6)。
+        //
+        // - ピア開始 bidi: 応答方向に WT ヘッダーがないため reliable_size は 0 で
+        //   RESET_STREAM_AT の対象。受信方向があるため STOP_SENDING の対象でもある
+        // - ピア開始 uni: ローカルに送信方向がないため RESET_STREAM_AT の対象外で、
+        //   STOP_SENDING の対象のみ
         let mut conn = make_server_with_established_wt_session(0);
 
         // session_id = 0 に紐づく WT bidi stream 4 と uni stream 2 を作成
-        // bidi: signal value 0x41 + session_id=0 → varint(0x41)=2 + varint(0)=1 = 3
         conn.feed_stream(4, &[0x40, 0x41, 0x00], false)
             .expect("test must succeed");
-        // uni: stream type 0x54 + session_id=0 → varint(0x54)=2 + varint(0)=1 = 3
         conn.feed_stream(2, &[0x40, 0x54, 0x00], false)
             .expect("test must succeed");
+        // FIN 済みでも関連ストリームとして残るピア開始ストリームは、
+        // 統合層が STOP_SENDING の要否を判断できるよう stop_sending_streams に含める
+        conn.feed_stream(4, &[], true)
+            .expect("ピア開始 bidi の FIN 受信に成功すること");
+        conn.feed_stream(2, &[], true)
+            .expect("ピア開始 uni の FIN 受信に成功すること");
         while conn.poll_event().expect("test must succeed").is_some() {}
 
         // CONNECT stream の RESET でセッション終了
@@ -6156,20 +6218,306 @@ mod tests {
         let Event::WebTransport(WebTransportEvent::SessionClosed {
             session_id,
             reset_streams,
+            stop_sending_streams,
             ..
         }) = event
         else {
             panic!("WebTransportEvent::SessionClosed が発火していない");
         };
         assert_eq!(session_id, 0);
-        assert_eq!(reset_streams.len(), 2);
-        for entry in &reset_streams {
-            assert!(
-                entry.reliable_size >= 3,
-                "reliable_size が stream header 長以上であること: {entry:?}"
-            );
-            assert_eq!(entry.reliable_size, 3);
-        }
+        // ピア開始 uni は RESET 対象外、ピア開始 bidi だけが RESET 対象
+        assert_eq!(reset_streams.len(), 1);
+        assert_eq!(reset_streams[0].stream_id, 4);
+        assert_eq!(
+            reset_streams[0].reliable_size, 0,
+            "ピア開始 bidi の応答方向には WT ヘッダーがないため reliable_size は 0 であること"
+        );
+        // ピア開始 bidi とピア開始 uni はどちらも STOP_SENDING 対象
+        assert_eq!(
+            stop_sending_streams,
+            vec![2, 4],
+            "ピア開始 uni と bidi が STOP_SENDING 対象に含まれること"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_buffered_peer_streams_split_by_direction() {
+        // Pending セッションに先行到着してバッファリングされたピア開始ストリームも
+        // 方向で対象を分ける。ピア開始 uni は STOP_SENDING のみ、ピア開始 bidi は
+        // reliable_size 0 の RESET_STREAM_AT と STOP_SENDING の両方が対象になる
+        // (draft-ietf-webtrans-http3-17 Section 4.3 / Section 4.4 / Section 6)。
+        let mut server = make_negotiated_wt_server();
+
+        // ピア開始 uni (stream_id=2) をバッファリング
+        server
+            .feed_stream(2, &[0x40, 0x54, 0x00], false)
+            .expect("バッファリングに成功すること");
+        // ピア開始 bidi (stream_id=4) をバッファリング
+        server
+            .feed_stream(4, &[0x40, 0x41, 0x00], false)
+            .expect("バッファリングに成功すること");
+        assert_eq!(
+            server.wt_sessions[&0].state,
+            WtSessionState::Pending,
+            "セッションが Pending のままであること"
+        );
+
+        // Pending セッションを CONNECT ストリームの RESET で終了させる
+        server
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = server
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        // バッファ済みのピア開始 bidi だけが RESET 対象で reliable_size は 0
+        assert_eq!(reset_streams.len(), 1);
+        assert_eq!(reset_streams[0].stream_id, 4);
+        assert_eq!(
+            reset_streams[0].reliable_size, 0,
+            "バッファ済みストリームの reliable_size は 0 であること"
+        );
+        // バッファ済みのピア開始 uni / bidi はどちらも STOP_SENDING 対象
+        assert_eq!(
+            stop_sending_streams,
+            vec![2, 4],
+            "バッファ済みのピア開始 uni と bidi が STOP_SENDING 対象に含まれること"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_client_peer_streams_split_by_direction() {
+        // クライアント側でもピア (サーバー) 開始ストリームを方向で振り分けること。
+        // サーバー開始 bidi (stream 1) は応答方向の RESET と受信方向の
+        // STOP_SENDING、サーバー開始 uni (stream 7) は STOP_SENDING のみが対象になる。
+        // サーバー制御ストリーム (3) と衝突しない uni として 7 を使う。
+        let mut client = wt_negotiated_client_with_session(0);
+        client
+            .feed_stream(1, &[0x40, 0x41, 0x00], false)
+            .expect("サーバー開始 bidi の受信に成功すること");
+        client
+            .feed_stream(7, &[0x40, 0x54, 0x00], false)
+            .expect("サーバー開始 uni の受信に成功すること");
+        while client
+            .poll_event()
+            .expect("受信イベントの取得に成功すること")
+            .is_some()
+        {}
+
+        client
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = client
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        assert_eq!(
+            reset_streams.len(),
+            1,
+            "サーバー開始 bidi だけが RESET 対象であること: {reset_streams:?}"
+        );
+        assert_eq!(
+            reset_streams[0].stream_id, 1,
+            "サーバー開始 bidi が RESET 対象であること"
+        );
+        assert_eq!(
+            reset_streams[0].reliable_size, 0,
+            "ピア開始 bidi の応答方向には WT ヘッダーがないこと"
+        );
+        assert_eq!(
+            stop_sending_streams,
+            vec![1, 7],
+            "サーバー開始 bidi と uni が STOP_SENDING 対象に含まれること"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_buffered_entry_missing_keeps_direction() {
+        // データ量上限超過で `BufferedStreamEntry` だけが除去され、
+        // `buffered_streams` に ID が残ったストリームでも、ストリーム ID から
+        // 方向を判定して RESET / STOP_SENDING の対象に含めること。
+        let mut server = make_negotiated_wt_server();
+        server
+            .feed_stream(4, &[0x40, 0x41, 0x00], false)
+            .expect("バッファリングに成功すること");
+        let session = server
+            .wt_sessions
+            .get_mut(&0)
+            .expect("セッションが存在すること");
+        assert!(
+            session.buffered_stream_entries.remove(&4).is_some(),
+            "バッファ済みエントリが存在すること"
+        );
+
+        server
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = server
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        assert_eq!(
+            reset_streams.len(),
+            1,
+            "エントリ欠落後も bidi が RESET 対象であること: {reset_streams:?}"
+        );
+        assert_eq!(reset_streams[0].stream_id, 4);
+        assert_eq!(reset_streams[0].reliable_size, 0);
+        assert_eq!(
+            stop_sending_streams,
+            vec![4],
+            "エントリ欠落後も bidi が STOP_SENDING 対象であること"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_client_local_uni_is_reset_only() {
+        // クライアント開始 uni は送信方向だけを持つため、RESET 対象のみで
+        // STOP_SENDING 対象には含まれないこと。
+        let mut client = wt_negotiated_client_with_session(0);
+        client
+            .register_local_wt_stream(0, 6)
+            .expect("ローカル uni の登録に成功すること");
+        client
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = client
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        assert_eq!(reset_streams.len(), 1);
+        assert_eq!(reset_streams[0].stream_id, 6);
+        assert_eq!(
+            reset_streams[0].reliable_size, 3,
+            "クライアント開始 uni の WT ヘッダー長と一致すること"
+        );
+        assert!(
+            stop_sending_streams.is_empty(),
+            "クライアント開始 uni は STOP_SENDING 対象に含まれないこと: {stop_sending_streams:?}"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_buffered_duplicate_is_deduped() {
+        // データ FC 超過で associated に戻されたバッファ済みストリームが、
+        // associated と buffered の両方に存在しても、SessionClosed の各リストに
+        // 同じ stream_id が重複しないこと。
+        let mut server = make_negotiated_wt_server();
+        server
+            .feed_stream(4, &[0x40, 0x41, 0x00], false)
+            .expect("バッファリングに成功すること");
+        let session = server
+            .wt_sessions
+            .get_mut(&0)
+            .expect("セッションが存在すること");
+        session.associated_streams.insert(4);
+        session.buffered_streams.push(4);
+
+        server
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = server
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        assert_eq!(
+            reset_streams.len(),
+            1,
+            "RESET 対象が重複しないこと: {reset_streams:?}"
+        );
+        assert_eq!(reset_streams[0].stream_id, 4);
+        assert_eq!(
+            stop_sending_streams,
+            vec![4],
+            "STOP_SENDING 対象が重複しないこと"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_closed_event_reset_streams_sorted() {
+        // reset_streams が stream_id の昇順であること。HashSet の反復順に
+        // 依存しないことを 2 本のローカル開始 bidi で検証する。
+        let mut server = make_server_with_established_wt_session(0);
+        server
+            .register_local_wt_stream(0, 1)
+            .expect("ローカル bidi 1 の登録に成功すること");
+        server
+            .register_local_wt_stream(0, 5)
+            .expect("ローカル bidi 5 の登録に成功すること");
+        server
+            .stream_reset(0, 0x99, 0)
+            .expect("CONNECT ストリームリセットに成功すること");
+
+        let event = server
+            .poll_event()
+            .expect("イベント取得に成功すること")
+            .expect("SessionClosed イベントが存在すること");
+        let Event::WebTransport(WebTransportEvent::SessionClosed {
+            reset_streams,
+            stop_sending_streams,
+            ..
+        }) = event
+        else {
+            panic!("SessionClosed イベントではない: {event:?}");
+        };
+        assert_eq!(
+            reset_streams
+                .iter()
+                .map(|entry| entry.stream_id)
+                .collect::<Vec<_>>(),
+            vec![1, 5],
+            "reset_streams が stream_id の昇順であること: {reset_streams:?}"
+        );
+        assert_eq!(
+            stop_sending_streams,
+            vec![1, 5],
+            "stop_sending_streams が stream_id の昇順であること"
+        );
     }
 
     #[test]

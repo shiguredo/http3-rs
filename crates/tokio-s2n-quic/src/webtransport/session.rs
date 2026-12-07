@@ -298,6 +298,8 @@ pub(crate) fn flow_control_error_session_closed(session_id: u64) -> WebTransport
         session_id,
         // 本クレートは WT データストリームを sans-I/O 層に登録しないため空
         reset_streams: Vec::new(),
+        // 受信方向の中断対象も sans-I/O 層に登録しないため空
+        stop_sending_streams: Vec::new(),
         error_code: WtErrorCode::FlowControlError as u64,
         close_error_code: flow_control_error_code(),
         close_message: String::new(),
@@ -384,8 +386,8 @@ impl WtSession {
     /// 予期せず切断された場合や `WtSession` 自身がドロップされた場合にも `None` になる)。
     ///
     /// tokio-s2n-quic では現状 WT データストリームを sans-I/O 層に登録しないため、
-    /// `SessionClosed { reset_streams }` は常に空 `Vec` になる。データストリームの
-    /// 後始末はアプリ層で `WtBiStream::finish` 等を用いて行うこと
+    /// `SessionClosed { reset_streams, stop_sending_streams }` は常に空 `Vec` になる。
+    /// データストリームの後始末はアプリ層で `WtBiStream::finish` 等を用いて行うこと
     /// (draft-ietf-webtrans-http3-16 Section 6)。
     pub async fn recv_event(&mut self) -> Option<WebTransportEvent> {
         self.event_rx.recv().await
@@ -626,10 +628,13 @@ pub(crate) fn is_forwardable_wt_event(event: &WebTransportEvent) -> bool {
 /// - `close_error_code`: 0 (WT_CLOSE_SESSION 未受信)
 /// - `close_message`: 空文字列
 /// - `reset_streams`: 空 (tokio-s2n-quic は WT データストリームを sans-I/O に登録しない)
+/// - `stop_sending_streams`: 空 (tokio-s2n-quic は WT データストリームを
+///   sans-I/O に登録しない)
 pub(crate) fn synthesized_session_closed(session_id: u64) -> WebTransportEvent {
     WebTransportEvent::SessionClosed {
         session_id,
         reset_streams: Vec::new(),
+        stop_sending_streams: Vec::new(),
         error_code: WtErrorCode::SessionGone as u64,
         close_error_code: 0,
         close_message: String::new(),
@@ -931,12 +936,17 @@ mod tests {
             WebTransportEvent::SessionClosed {
                 session_id,
                 reset_streams,
+                stop_sending_streams,
                 error_code,
                 close_error_code,
                 close_message,
             } => {
                 assert_eq!(session_id, 4, "セッション ID が設定されること");
                 assert!(reset_streams.is_empty(), "リセット対象は空であること");
+                assert!(
+                    stop_sending_streams.is_empty(),
+                    "STOP_SENDING 対象は空であること"
+                );
                 assert_eq!(
                     error_code, 0x045d4487,
                     "RESET_STREAM 用のエラーコードが WT_FLOW_CONTROL_ERROR であること"

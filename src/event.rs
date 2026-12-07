@@ -6,14 +6,26 @@ use crate::varint::VarInt;
 
 /// WebTransport セッション終了時にリセットすべきストリームの情報
 ///
-/// (draft-ietf-webtrans-http3-15 Section 6 / Section 4.4 / Section 5.4)
+/// (draft-ietf-webtrans-http3-17 Section 6 / Section 4.4)
 ///
 /// `reliable_size` は draft-ietf-quic-reliable-stream-reset の `RESET_STREAM_AT`
-/// に渡す reliable size。WebTransport データストリームの場合は stream header
-/// (stream type / signal value + session_id varint) のバイト数以上である
-/// 必要がある。`reset_stream_at` transport parameter がネゴシエートされていない
-/// 経路 (draft-02/07) では呼び出し側が通常の `RESET_STREAM` にフォールバック
-/// することを想定し、本フィールドは 0 でも構わない。
+/// に渡す reliable size。送信方向に WebTransport データストリームの stream header
+/// (stream type / signal value + session_id varint) が存在する場合だけ、
+/// そのヘッダー長を含める。方向ごとの値は次のとおり。
+///
+/// - ローカル開始双方向 / ローカル開始単方向: WT ヘッダー長
+///   (開始側であるローカルが、セッション終了までにヘッダーを送信済みであること)
+/// - ピア開始双方向の応答方向: 0
+///   (アプリケーション指定オフセットを導入した場合はオフセットのみ)
+///   (WT ヘッダーは双方向ストリームの開始側だけが送る。
+///   draft-ietf-webtrans-http3-17 Section 4.3)
+/// - バッファ済み双方向ストリーム: 0
+///
+/// この値は送信方向の `RESET_STREAM_AT` にだけ使う。STOP_SENDING には使わず、
+/// 受信方向の中断対象は `WebTransportEvent::SessionClosed.stop_sending_streams`
+/// で別に通知する。`reset_stream_at` transport parameter がネゴシエートされて
+/// いない経路 (draft-02/07) では呼び出し側が通常の `RESET_STREAM` に
+/// フォールバックすることを想定し、本フィールドは 0 でも構わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WtStreamReset {
     /// QUIC ストリーム ID
@@ -69,26 +81,60 @@ pub enum WebTransportEvent {
         stream_id: u64,
     },
     /// セッション終了
-    /// (draft-ietf-webtrans-http3-15 Section 6)
+    /// (draft-ietf-webtrans-http3-17 Section 6)
     ///
-    /// セッションが終了した。`reset_streams` に含まれる全ストリームに対して
-    /// `error_code` を使用して `RESET_STREAM_AT` (reliable_size を伴う) と
-    /// STOP_SENDING を送信すること。`reset_stream_at` transport parameter が
-    /// ネゴシエートされていない経路では通常の `RESET_STREAM` にフォールバックする。
+    /// セッションが終了した。送信方向の中断と受信方向の中断は別のリストで通知する。
+    /// 双方向ストリームは両方のリストに含まれる。
+    ///
+    /// - `reset_streams`: `error_code` を使用して `RESET_STREAM_AT`
+    ///   (`WtStreamReset::reliable_size` を伴う) を送信する対象。
+    ///   ローカル開始双方向 / ローカル開始単方向 / ピア開始双方向を含む。
+    ///   ピア開始単方向はローカルに送信方向がないため含まれない
+    ///   (RFC 9000 Section 19.4 の STREAM_STATE_ERROR を避ける)。
+    ///   送信方向が終端状態 (Data Recvd / Reset Recvd) のストリームには
+    ///   RESET_STREAM / RESET_STREAM_AT を送ってはならない (スキップする)。
+    ///   RFC 9000 Section 3.3 の MUST NOT。
+    ///   `reset_stream_at` transport parameter がネゴシエートされていない経路では
+    ///   通常の `RESET_STREAM` にフォールバックする。
+    /// - `stop_sending_streams`: `error_code` を使用して STOP_SENDING を送信する
+    ///   対象。ローカル開始双方向 / ピア開始双方向 / ピア開始単方向を含む。
+    ///   ローカル開始単方向はローカルに受信方向がないため含まれない
+    ///   (RFC 9000 Section 19.5 の STREAM_STATE_ERROR を避ける)。
+    ///   エラーコードは `error_code` を共用する。
+    ///   FIN を受信済みのストリームも含まれ得る。ピアから RESET_STREAM を
+    ///   受信済みのストリームも含まれ得るが、統合層は RFC 9000 Section 3.3 に
+    ///   従い、既に RESET_STREAM を受信したストリームには STOP_SENDING を
+    ///   送ってはならない (スキップする)。受信完了済みのストリームは
+    ///   スキップしてよい。
+    ///
+    /// ピア開始双方向ストリームの応答方向には WT ヘッダーがないため、
+    /// `reset_streams` の `reliable_size` は 0 になる
+    /// (アプリケーション指定オフセットを導入した場合はオフセットのみ)
+    /// (draft-ietf-quic-reliable-stream-reset Section 4 の FRAME_ENCODING_ERROR を
+    /// 避ける)。
     SessionClosed {
         /// セッション ID (CONNECT ストリーム ID)
         session_id: u64,
-        /// リセットすべきストリーム情報の一覧 (stream_id と reliable_size)
+        /// `RESET_STREAM_AT` を送信すべきストリーム情報の一覧
+        ///
+        /// 送信方向があるストリームだけを含む。双方向ストリームは
+        /// `stop_sending_streams` にも含まれる。stream_id の昇順。
         reset_streams: Vec<WtStreamReset>,
+        /// STOP_SENDING を送信すべきストリーム ID の一覧
+        ///
+        /// 受信方向があるストリームだけを含む。双方向ストリームは
+        /// `reset_streams` にも含まれる。stream_id の昇順。エラーコードは
+        /// `error_code` を共用する。
+        stop_sending_streams: Vec<u64>,
         /// RESET_STREAM / STOP_SENDING に使用するエラーコード
         /// (WT_SESSION_GONE / WT_ALPN_ERROR 等)
         error_code: u64,
         /// WT_CLOSE_SESSION カプセルのアプリケーションエラーコード
-        /// (draft-ietf-webtrans-http3-15 Section 6)
+        /// (draft-ietf-webtrans-http3-17 Section 6)
         /// WT_CLOSE_SESSION なしの終了 (FIN / RESET_STREAM) の場合は 0
         close_error_code: u32,
         /// WT_CLOSE_SESSION カプセルのエラーメッセージ
-        /// (draft-ietf-webtrans-http3-15 Section 6)
+        /// (draft-ietf-webtrans-http3-17 Section 6)
         /// WT_CLOSE_SESSION なしの終了の場合は空文字列
         close_message: String,
     },
