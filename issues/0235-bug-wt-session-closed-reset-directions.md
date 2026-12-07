@@ -1,7 +1,7 @@
 # SessionClosed の RESET / STOP_SENDING 対象と reliable_size を送信方向に合わせる
 
 - Created: 2026-11-10
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-07
 - Branch: feature/fix-wt-session-closed-reset-directions
 - Polished: 2026-12-07
 - Refreshed: 2026-11-14
@@ -176,3 +176,34 @@ STOP_SENDING の対象をストリームの方向に合わせ、送信方向に 
   エッジケースの送信済み追跡
 - ピアの RESET_STREAM 受信時に `disassociate_stream` がローカル送信方向まで外す問題
 - 上記 2 点は本 issue では扱わない。必要なら別 issue を起票する
+
+## 解決方法
+
+- `WebTransportEvent::SessionClosed` に `stop_sending_streams: Vec<u64>` を追加し、
+  `reset_streams` を RESET_STREAM_AT の対象、`stop_sending_streams` を STOP_SENDING の
+  対象に分離した。双方向ストリームは両方に含み、ピア開始 uni は reset から、
+  ローカル開始 uni は STOP_SENDING から除外する。
+- `terminate_wt_session_with` でストリーム種別とロールから方向を判定し、
+  `reset_streams` と `stop_sending_streams` を stream_id 昇順で返すようにした。
+  バッファ済みストリームはピア開始として扱い、bidi は reliable_size 0 の reset と
+  STOP_SENDING、uni は STOP_SENDING のみに振り分ける。associated と buffered の
+  両方に存在する場合は重複を除外する。
+- `WtStreamReset.reliable_size` はローカル開始 bidi / uni のみ WT ヘッダー長とし、
+  ピア開始 bidi の応答方向とバッファ済みストリームは 0 にした。
+  `wt_stream_header_len` の戻り値は変更せず、判定は `terminate_wt_session_with` 側で行う。
+- `SessionClosed`、`WtStreamReset.reliable_size`、`wt_stream_header_len`、
+  `register_local_wt_stream`、`docs/WT_HTTP3.md` の doc を方向依存に更新した。
+  終端状態からの RESET_STREAM 送出禁止 (RFC 9000 Section 3.3) と、
+  ピア RESET_STREAM 受信済みストリームへの STOP_SENDING 抑制も明記した。
+- `crates/tokio-s2n-quic` の `SessionClosed` 構築 2 箇所とテストヘルパ 1 箇所を
+  新フィールドへ追従させ、doc の「空 Vec」記述も更新した。
+- 0199 は本 issue に統合するため closed にした。
+- テストを追加・更新した。
+  - ピア開始 bidi / uni の方向分離と FIN 済み継続
+  - ローカル開始 bidi / uni の方向分離
+  - クライアント側のピア開始 bidi / uni とローカル開始 uni
+  - バッファ済み bidi / uni、エントリ欠落、associated との重複
+  - `reset_streams` / `stop_sending_streams` の昇順
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude interop_h3 --exclude interop_wt` が通る。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
