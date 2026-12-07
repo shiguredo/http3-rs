@@ -748,6 +748,7 @@ mod tests {
         Event::WebTransport(WebTransportEvent::SessionClosed {
             session_id: STREAM_ID,
             reset_streams: Vec::<WtStreamReset>::new(),
+            stop_sending_streams: Vec::new(),
             error_code: 0,
             close_error_code: 42,
             close_message: String::from("bye"),

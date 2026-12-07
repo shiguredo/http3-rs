@@ -180,11 +180,19 @@ impl Connection {
     /// ヘッダーは開始側がストリーム先頭で 1 回だけ送信する
     /// (draft-ietf-webtrans-http3-16 Section 4.3)。
     ///
+    /// 登録後にアプリケーションは WT ヘッダー (signal value / stream type +
+    /// session ID) をストリーム先頭へ送信し、セッション終了までに送信済みで
+    /// なければならない。セッション終了時の `RESET_STREAM_AT` の reliable size は
+    /// このヘッダー長を使うため、未送信のままセッションが終了するケースは
+    /// 本 API の対象外とする (draft-ietf-webtrans-http3-17 Section 4.4)。
+    ///
     /// 登録はセッション終了時まで維持され、`wt_stream_header_len` はヘッダー長を返し続ける。
     /// 自側が送信したヘッダーを含む RESET_STREAM_AT の reliable size 計算に必要なため
-    /// (draft-ietf-webtrans-http3-16 Section 4.4)。セッション終了時、登録された bidi / uni は
-    /// `WebTransportEvent::SessionClosed { reset_streams }` に stream_id と reliable_size 付きで
-    /// 含まれ、統合層は RESET_STREAM_AT を送出する。
+    /// (draft-ietf-webtrans-http3-16 Section 4.4)。セッション終了時、登録された
+    /// bidi は `WebTransportEvent::SessionClosed.reset_streams` と
+    /// `WebTransportEvent::SessionClosed.stop_sending_streams` の両方に、
+    /// 登録された uni は `reset_streams` だけに含まれ、統合層はそれぞれ
+    /// RESET_STREAM_AT と STOP_SENDING を送出する。
     ///
     /// bidi の FIN で WT_MAX_STREAMS クレジットは返却されない (WT_MAX_STREAMS はピアが
     /// 開くストリーム数の制限。Section 5.3)。
@@ -552,10 +560,16 @@ impl Connection {
     /// - 双方向ストリーム: signal value (0x41) varint + session_id varint
     /// - 単方向ストリーム: stream type (0x54) varint + session_id varint
     ///
-    /// 上位層は本値を `RESET_STREAM_AT` の reliable size の下限として使用する。
+    /// 開始側がストリーム先頭で送る WT ヘッダーの長さを返す。
     /// `stream_id` が WebTransport データストリームとして登録されていない場合は
-    /// 0 を返す (CONNECT stream や非 WT ストリーム)。将来のドラフトで stream
-    /// header フォーマットが変更される可能性がある。
+    /// 0 を返す (CONNECT stream や非 WT ストリーム)。
+    ///
+    /// 本値は送信方向に WT ヘッダーがある場合の `RESET_STREAM_AT` の reliable size
+    /// に使う (ローカル開始 bidi / uni)。WT ヘッダーは双方向ストリームの開始側だけが
+    /// 送るため (draft-ietf-webtrans-http3-17 Section 4.3)、ピア開始 bidi ストリーム
+    /// の応答方向では本値はヘッダー長を返すが、そのまま reliable size に使っては
+    /// ならない (0 にする。`WtStreamReset.reliable_size` を参照)。
+    /// 将来のドラフトで stream header フォーマットが変更される可能性がある。
     pub fn wt_stream_header_len(&self, stream_id: u64) -> u64 {
         use crate::webtransport::stream::{BIDIRECTIONAL_SIGNAL_VALUE, UNIDIRECTIONAL_STREAM_TYPE};
         // signal value / stream type は WebTransport プロトコルの定数なので const 文脈で

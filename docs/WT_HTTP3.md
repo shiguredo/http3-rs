@@ -233,13 +233,13 @@ draft-17 の仕様は、その本文で定義された版 (本文版) と、そ�
 - 範囲外のエラーコードを受信した場合、ストリームはリセットされるがアプリケーションエラーコードなしとして扱う
 
 **draft-17**:
-- `RESET_STREAM_AT` の Reliable Size を、ストリームヘッダーの長さにアプリケーション指定オフセットを加えた値にする (Section 4.4)
+- `RESET_STREAM_AT` の Reliable Size を、送信方向にストリームヘッダーがある場合はその長さにアプリケーション指定オフセットを加えた値にする (Section 4.4)
 - アプリケーションが配送を希望するペイロード先頭部分も、リセット時に確実に配送する
 - 中継者が `RESET_STREAM_AT` を転送する場合、hop ごとに WT ヘッダー長が異なることを考慮して Reliable Size を補正する
 - `WT_APPLICATION_ERROR` 範囲外のエラーコードは、`RESET_STREAM` / `RESET_STREAM_AT` / `STOP_SENDING` のいずれでもアプリケーションエラーコードに変換しない
 
 **実装状況**:
-- WT ストリームのヘッダー長は `Connection::wt_stream_header_len` で取得でき、セッション終了時の `WtStreamReset::reliable_size` に反映する。`RESET_STREAM_AT` フレーム自体の送出は QUIC 層 (統合層) の責務である
+- WT ストリームのヘッダー長は `Connection::wt_stream_header_len` で取得できる。セッション終了時の `WebTransportEvent::SessionClosed` は送信方向と受信方向を分けて通知し、`reset_streams` の `WtStreamReset::reliable_size` には送信方向に WT ヘッダーがある場合だけヘッダー長を反映する (ローカル開始 bidi / uni はヘッダー長、ピア開始 bidi の応答方向とバッファ済みは 0。アプリケーション指定オフセットを導入した場合はオフセットのみ)。受信方向の中断対象は `stop_sending_streams` で通知し、双方向ストリームは両方に含まれる。`RESET_STREAM_AT` と STOP_SENDING のフレーム自体の送出は QUIC 層 (統合層) の責務である
 - アプリケーション指定オフセットは未対応。下位 QUIC API が任意の Reliable Size / オフセットを受け取れないため
   - `shiguredo_ngtcp2_tokio` (固定依存 `2026.1.0-canary.4`) の `reset_stream_reliable` はストリーム ID とエラーコードだけを受け取り、アプリケーション指定オフセットを指定できない
   - s2n-quic 1.91 は `RESET_STREAM_AT` の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない
@@ -441,13 +441,13 @@ draft-14 以降ではセッションレベルのフロー制御が追加され�
 
 ### 8.1 RESET_STREAM_AT の必須化
 
-`reset_stream_at` トランスポートパラメータが前提条件に追加された。ストリームリセット時にストリームヘッダー (Session ID) の確実な配信を保証するため、Reliable Size をヘッダーサイズ以上に設定する必要がある。draft-17 では、これにアプリケーション指定オフセットを加える (本書 Section 2.3)。
+`reset_stream_at` トランスポートパラメータが前提条件に追加された。ストリームリセット時にストリームヘッダー (Session ID) の確実な配信を保証するため、送信方向に WT ヘッダーがある場合は Reliable Size をヘッダーサイズ以上に設定する必要がある。draft-17 では、これにアプリケーション指定オフセットを加える (本書 Section 2.3)。
 
 参照: `draft-ietf-quic-reliable-stream-reset-07` (draft-14 / 15)。draft-16 は `-09`、draft-17 は `-11` を参照する。
 
 **実装での扱い**:
 
-- `shiguredo_http3` は RESET_STREAM_AT の Reliable Size を決めるための WT ストリームのヘッダー長を上位層へ提供する (`Connection::wt_stream_header_len`)。RESET_STREAM_AT フレームの送出自体は QUIC 層 (統合層) の責務である
+- `shiguredo_http3` は RESET_STREAM_AT の Reliable Size を決めるための WT ストリームのヘッダー長を上位層へ提供する (`Connection::wt_stream_header_len`)。ヘッダーは双方向ストリームの開始側だけが送るため、ピア開始双方向ストリームの応答方向ではこの値を使わず 0 とする (`WtStreamReset::reliable_size`)。RESET_STREAM_AT フレームの送出自体は QUIC 層 (統合層) の責務である
 - QUIC 層が RESET_STREAM_AT を公開していない場合、統合層は通常の RESET_STREAM を使うしかなく、この MUST を満たせない。接続自体は維持し、既知の制限として扱う。
 - `examples/wt_server` が使う s2n-quic 1.91 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` トランスポートパラメータを取得する API も公開していない。そのため `examples/wt_server` は `reset_stream_at` 非対応 (`false` 固定) で動作する。`shiguredo_http3` は、ネゴシエートした draft が `reset_stream_at` を要求する場合に CONNECT を `H3_MESSAGE_ERROR` で拒否するため (`src/connection/wt_session.rs` の `validate_wt_connect_request_server`)、`examples/wt_server` に接続できるのは `reset_stream_at` を要求しない draft-02 / draft-07 クライアントに限られる。draft-14 / 15 / 16 / 17 クライアントとの接続は、s2n-quic が両 API を公開して `reset_stream_at` 対応へ切り替えるまで行えない。
 

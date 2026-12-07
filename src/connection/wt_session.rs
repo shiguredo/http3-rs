@@ -421,7 +421,20 @@ impl Connection {
     ///
     /// CONNECT stream の FIN、RESET_STREAM、WT_CLOSE_SESSION 受信時に呼ばれる。
     /// セッションエントリを `wt_sessions` から除去し、終了済みセッション ID を
-    /// tombstone に記録する (draft-ietf-webtrans-http3-16 Section 6)。
+    /// tombstone に記録する (draft-ietf-webtrans-http3-17 Section 6)。
+    ///
+    /// 関連ストリームは送信方向と受信方向で振り分ける。
+    ///
+    /// - 送信方向があるストリーム (ローカル開始 bidi / uni、ピア開始 bidi) は
+    ///   `SessionClosed.reset_streams` に `RESET_STREAM_AT` の対象として含める
+    /// - 受信方向があるストリーム (ローカル開始 bidi、ピア開始 bidi / uni) は
+    ///   `SessionClosed.stop_sending_streams` に STOP_SENDING の対象として含める
+    /// - バッファ済みのピア開始 bidi は両方、ピア開始 uni は STOP_SENDING のみを
+    ///   対象に含める
+    ///
+    /// `reliable_size` には送信方向に WT ヘッダーがある場合だけヘッダー長を
+    /// 含める。ピア開始 bidi の応答方向とバッファ済みストリームは 0 にする
+    /// (draft-ietf-webtrans-http3-17 Section 4.3 / Section 4.4)。
     pub(crate) fn terminate_wt_session_with(
         &mut self,
         session_id: u64,
@@ -438,41 +451,92 @@ impl Connection {
             // 関連する全ストリーム ID を収集
             let associated_stream_ids: Vec<u64> =
                 session.associated_streams.iter().copied().collect();
+            let associated_stream_set: std::collections::HashSet<u64> =
+                associated_stream_ids.iter().copied().collect();
 
-            // バッファリングされたストリームも対象に含める
+            // バッファリングされたストリームも対象に含める。バッファ済みストリームは
+            // ピア開始なので、ストリーム ID から双方向 / 単方向を判定できる。
+            // データ量上限を超えてエントリだけが除去されたストリームも Vec に残るため、
+            // `BufferedStreamEntry` の有無には依存しない。
             let buffered_stream_ids = session.take_buffered_streams();
-
-            // バッファリングされたストリームのエントリを除去する
             for sid in &buffered_stream_ids {
                 session.buffered_stream_entries.remove(sid);
             }
 
             // wt_uni_streams / wt_bidi_streams から除去する前に reliable size を計算する。
-            // (draft-ietf-webtrans-http3-15 Section 6 / Section 4.4 / Section 5.4)
+            // 送信方向がないストリームに RESET_STREAM_AT を送るとピアで
+            // STREAM_STATE_ERROR になり、受信方向がないストリームに STOP_SENDING を送ると
+            // 同じく STREAM_STATE_ERROR になる
+            // (RFC 9000 Section 19.4 / Section 19.5)。
             let mut reset_streams: Vec<WtStreamReset> =
                 Vec::with_capacity(associated_stream_ids.len() + buffered_stream_ids.len());
+            let mut stop_sending_streams: Vec<u64> =
+                Vec::with_capacity(associated_stream_ids.len() + buffered_stream_ids.len());
             for &sid in &associated_stream_ids {
-                let reliable_size = self.wt_stream_header_len(sid);
-                reset_streams.push(WtStreamReset {
-                    stream_id: sid,
-                    reliable_size,
-                });
+                let kind = crate::stream::StreamKind::from_stream_id(sid);
+                let local_bidi = self.is_local_initiated_bidi(kind);
+                let local_uni = self.is_local_initiated_uni(kind);
+                let bidi = kind.is_bidirectional();
+                // 送信方向があるストリームだけ RESET_STREAM_AT の対象にする。
+                // ピア開始 uni はローカルに送信方向がないため対象外。
+                if bidi || local_uni {
+                    // WT ヘッダーは双方向ストリームの開始側だけが送るため、
+                    // ピア開始 bidi の応答方向にはヘッダーがない。ヘッダー長を
+                    // reliable size に使うと Final Size を超えてピアが
+                    // FRAME_ENCODING_ERROR で接続を閉じる
+                    // (draft-ietf-quic-reliable-stream-reset Section 4)。
+                    let reliable_size = if local_bidi || local_uni {
+                        self.wt_stream_header_len(sid)
+                    } else {
+                        0
+                    };
+                    reset_streams.push(WtStreamReset {
+                        stream_id: sid,
+                        reliable_size,
+                    });
+                }
+                // 受信方向があるストリームだけ STOP_SENDING の対象にする。
+                // ローカル開始 uni はローカルに受信方向がないため対象外。
+                if !local_uni {
+                    stop_sending_streams.push(sid);
+                }
             }
             for sid in &associated_stream_ids {
                 self.wt_uni_streams.remove(sid);
                 self.wt_bidi_streams.remove(sid);
             }
-            for sid in buffered_stream_ids {
-                reset_streams.push(WtStreamReset {
-                    stream_id: sid,
-                    reliable_size: 0,
-                });
+            for sid in &buffered_stream_ids {
+                self.wt_uni_streams.remove(sid);
+                self.wt_bidi_streams.remove(sid);
             }
+            for &sid in &buffered_stream_ids {
+                // データ FC 超過で associated に戻されたストリームは、上の
+                // associated_stream_ids 側ですでに処理済みなので重複させない。
+                if associated_stream_set.contains(&sid) {
+                    continue;
+                }
+                // バッファ済みストリームは送信も受信もしていないため、
+                // reliable size は 0 にする。ピア開始 bidi は応答方向への
+                // RESET_STREAM_AT と受信方向への STOP_SENDING の両方が対象、
+                // ピア開始 uni は STOP_SENDING のみが対象。
+                if crate::stream::StreamKind::from_stream_id(sid).is_bidirectional() {
+                    reset_streams.push(WtStreamReset {
+                        stream_id: sid,
+                        reliable_size: 0,
+                    });
+                }
+                stop_sending_streams.push(sid);
+            }
+
+            // HashSet 由来の順序を公開イベントへ持ち込まない。
+            reset_streams.sort_unstable_by_key(|entry| entry.stream_id);
+            stop_sending_streams.sort_unstable();
 
             self.events
                 .push_back(Event::WebTransport(WebTransportEvent::SessionClosed {
                     session_id,
                     reset_streams,
+                    stop_sending_streams,
                     error_code,
                     close_error_code,
                     close_message,
@@ -710,7 +774,8 @@ impl Connection {
 
         // データ FC の計上と自動消費 (draft-ietf-webtrans-http3-16 Section 5.4)
         // 超過でセッション終了した場合は StreamReset イベントを発火しない
-        // (SessionClosed の reset_streams に含まれるため)
+        // (SessionClosed の stop_sending_streams に含まれ、bidi は reset_streams
+        // にも含まれるため)
         if self.account_wt_stream_reset(session_id, stream_id, final_size) {
             return true;
         }
