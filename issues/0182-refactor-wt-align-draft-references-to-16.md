@@ -4,7 +4,7 @@
 - Completed: {YYYY-MM-DD}
 - Branch: feature/refactor-wt-align-draft-references-to-16
 - Polished: {YYYY-MM-DD}
-- Deps-Open: 0234
+- Deps-Closed: 0234
 
 ## 目的
 

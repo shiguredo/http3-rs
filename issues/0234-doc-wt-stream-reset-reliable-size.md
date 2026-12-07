@@ -1,7 +1,7 @@
 # 受信 StreamReset の doc に Reliable Size 非搭載の理由と final_size の方向依存を記録する
 
 - Created: 2026-11-09
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-08
 - Branch: feature/update-wt-stream-reset-reliable-size-doc
 - Polished: 2026-12-08
 - Deps-Closed: 0235
@@ -161,3 +161,29 @@
   `shiguredo_ngtcp2_sys 2026.1.0-canary.4` の `src/bindings.rs`、`s2n-quic-core 0.92.0` の `src/stream/error.rs`
   - <https://crates.io/api/v1/crates/shiguredo_ngtcp2_tokio/2026.1.0-canary.4/download>
   - <https://crates.io/api/v1/crates/s2n-quic-core/0.92.0/download>
+
+## 解決方法
+
+- `WebTransportEvent::StreamReset` の doc に、受信した Reliable Size を載せない理由を
+  記録した。draft-17 Section 4.4 が受信者への引き渡しを要求しないこと、
+  固定依存の QUIC ライブラリが受信 Reliable Size を公開しないこと、
+  値の供給経路がないフィールドを公開 API に追加しないことを明記した。
+- Reliable Size は送信方向に WT ヘッダーがある場合だけヘッダー長を含み、0 も有効値で、
+  複数の `RESET_STREAM_AT` / `RESET_STREAM` では最小値だけが有効であることを明記した。
+- `SessionClosed.reset_streams` の `WtStreamReset.reliable_size` は送信方向の
+  `RESET_STREAM_AT` に設定する値であり、本イベントの受信通知とは役割が異なることを明記した。
+- `StreamReset.final_size` の doc を方向依存に修正し、Final Size を取得できた場合に
+  ピアが送信方向へ WT ヘッダーを送っていればヘッダー長以上になること、
+  ローカル開始双方向ストリームの応答方向ではヘッダーを含まないことを明記した。
+- `final_size = 0` が、Final Size を公開しない QUIC ライブラリ、実際の Final Size 0、
+  ローカル検出の破棄のいずれでも起こり、これらを区別できないことを明記した。
+- 既存の `(draft-ietf-webtrans-http3-15 Section 4.4)` 引用を削除し、
+  RFC 9000 Section 19.4 / Section 4.5 と
+  draft-ietf-quic-reliable-stream-reset-11 Section 4 / 5 / 5.2 に置き換えた。
+- `StreamReset` / `StreamStopSending` の variant 見出しを draft-17 に揃えた。
+- 0182 の対象から `StreamReset` / `StreamStopSending` を外し、`Deps-Open: 0234` を
+  付けて実施順を固定した。0234 の完了に合わせて `Deps-Closed: 0234` に更新した。
+- コードと公開 API は変更していない。`cargo fmt --all -- --check`、
+  `cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude interop_h3 --exclude interop_wt` が通る。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
