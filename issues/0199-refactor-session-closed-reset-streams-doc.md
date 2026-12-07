@@ -1,7 +1,7 @@
 # `WebTransportEvent::SessionClosed.reset_streams` の docstring にストリーム方向別の指示を明示する
 
 - Created: 2026-08-27
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-07
 - Branch: feature/refactor-session-closed-reset-streams-doc
 - Polished: {YYYY-MM-DD}
 
@@ -34,6 +34,11 @@
 - `cargo test --all` と `cargo fmt --all -- --check` と `cargo clippy --all-targets --all-features -- -D warnings` が通る (docstring 変更のみ、実装ロジックは変えない)
 
 ## 解決方法
+
+0235 が `SessionClosed.reset_streams` の対象を送信方向に限定し、受信方向の
+STOP_SENDING 対象を `stop_sending_streams` で返す設計を採用するため、
+本 issue の doc のみの修正は 0235 に統合する。重複を避けるため closed にする。
+実装と doc 更新は 0235 で行う。
 
 ### 関連ファイル
 
