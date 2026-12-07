@@ -10,9 +10,11 @@
 ## 目的
 
 `WebTransportEvent::StreamReset` が受信リセットに `Reliable Size` を載せない理由を `src/event.rs` の doc コメントに記録する。
+併せて `StreamReset` / `StreamStopSending` の variant 見出しの draft 参照を draft-17 に揃える。
 `SessionClosed.reset_streams` の `WtStreamReset.reliable_size` は送信指示であるのに対し、`StreamReset` は受信通知であり、
 両者は役割が異なる。受信通知に Reliable Size を載せる仕様上の要求も、値を供給できる下位 API もない。
-なお送信側の doc は 0235 で方向依存に更新済みであり、本 issue は受信通知である `StreamReset` の doc だけを扱う。
+なお送信側の doc は 0235 で方向依存に更新済みであり、本 issue は受信通知である `StreamReset` の doc と、
+`StreamReset` / `StreamStopSending` の variant 見出しの draft 参照を扱う。
 併せて、同じ variant の `final_size` の doc が方向非依存になっている誤りを修正する。
 理由が残っていないと、将来「対称性のため」に値を供給できないフィールドを追加する変更が再提案される。
 
@@ -42,7 +44,8 @@
   Reliable Size と Final Size の関係は draft-ietf-quic-reliable-stream-reset-11 Section 4 にある
 - 固定依存の QUIC ライブラリが Final Size を公開しない場合 (tokio-s2n-quic) は
   `final_size = 0` が渡される。0 は実際の Final Size 0 とも区別できない
-  (RFC 9000 Section 4.5 は、バイトを送っていない場合の Final Size を 0 と定義する)
+  (RFC 9000 Section 4.5 は、バイトを送っていない場合の Final Size を 0 と定義する)。
+  ローカル検出の破棄でも 0 を渡すため、この場合も Final Size 0 ではない
 - 固定依存の両アダプタは受信 Reliable Size を公開しない
   - `shiguredo_ngtcp2_tokio 2026.1.0-canary.4` の `ConnectionEvent::StreamReset` は
     `stream_id` / `final_size` / `app_error_code` のみ。下位の `ngtcp2_stream_reset` コールバックも
@@ -65,29 +68,33 @@
   - draft-17 Section 4.4 は受信者への Reliable Size 引き渡しを要求しない
   - 固定依存の QUIC ライブラリが受信 Reliable Size を公開しない
   - 値を供給できる経路がない `Option` フィールドは動作を保証できないため公開しない
-  - Reliable Size は送信方向に WT ヘッダーがある場合のみヘッダー長を含み、複数 frame では最小値のみ有効であるため、
-    単純な対称フィールドとして扱えない
+  - Reliable Size は送信方向に WT ヘッダーがある場合のみヘッダー長を含み、複数の
+    `RESET_STREAM_AT` / `RESET_STREAM` では最小値のみ有効であるため、単純な対称フィールドとして扱えない
   - doc には内部ファイル名 (`CODEBASE.md` 等) や issue 番号を書かず、利用者視点の理由だけを書く
 - 同じ doc で、`SessionClosed.reset_streams` の `WtStreamReset.reliable_size` は送信指示であり、
   本イベントの受信通知とは役割が異なることを明記する
-- `StreamReset.final_size` の doc を方向依存に修正する。ピアが送信方向に WT ヘッダーを送っている場合は
-  ヘッダー長以上になるが、ローカル開始双方向ストリームの応答方向ではヘッダーを含まない。
-- `final_size` の doc に、固定依存の QUIC ライブラリが Final Size を公開しない場合に 0 が入り、
-  0 は実際の Final Size 0 と区別できないことを明記する。RFC 9000 Section 4.5 も引用する
+- `StreamReset.final_size` の doc を方向依存に修正する。Final Size を取得できた場合、
+  ピアが送信方向に WT ヘッダーを送っていればヘッダー長以上になるが、
+  ローカル開始双方向ストリームの応答方向ではヘッダーを含まない。
+- `final_size` の doc に、固定依存の QUIC ライブラリが Final Size を公開しない場合、
+  実際の Final Size 0、ローカル検出の破棄の 3 つで 0 が入り、これらを区別できないことを明記する。
+  RFC 9000 Section 4.5 も引用する。`StreamReset` の variant doc も
+  「受信またはローカル検出の破棄」に合わせる
 - `StreamReset.final_size` の既存引用 `(draft-ietf-webtrans-http3-15 Section 4.4)` を削除し、
   RFC 9000 Section 19.4 (Final Size の定義) と
   draft-ietf-quic-reliable-stream-reset-11 Section 4 (Reliable Size > Final Size で FRAME_ENCODING_ERROR)
   に置き換える
 - `StreamReset` / `StreamStopSending` の variant 見出しの draft 参照を draft-17 に揃える。
-  0182 と同一 doc ブロックを触るため、0182 を draft-17 に refresh するか、0182 の対象から
-  この 2 variant を外すことを前提とする。0182 の完了条件 (draft-15 参照 0 件) だけでは
-  draft-16 / 17 の混在を防げないため、実施順も固定する
+  0182 と同一 doc ブロックを触るため、0182 の対象からこの 2 variant を外し、
+  本 issue が draft-17 に更新する。0182 の完了条件 (draft-15 参照 0 件) だけでは
+  draft-16 / 17 の混在を防げないため、0182 に `Deps-Open: 0234` を付けて実施順を固定する
 - 再検討条件を `StreamReset` の doc に書く。
   固定依存の QUIC ライブラリが受信 Reliable Size を公開する、かつ受信アプリが宣言値そのものを必要とする
   ユースケースが生じた場合は、`StreamReset` へのフィールド追加と `Connection::stream_reset` の引数追加を
   破壊的変更として許容して再検討する。受信 Reliable Size は複数 frame の最小値だけが有効である点も再掲する
 - doc コメントに issue 番号を書かず、理由そのものを書く
-- 本 issue は受信通知である `StreamReset` の doc に限定する。送信指示である `WtStreamReset` /
+- 本 issue は受信通知である `StreamReset` の doc と、`StreamReset` / `StreamStopSending` の
+  variant 見出しの draft 参照に限定する。送信指示である `WtStreamReset` /
   `SessionClosed.reset_streams` / `SessionClosed.stop_sending_streams` の doc は 0235 で
   方向依存に更新済みのため変更せず、`StreamReset` の doc から参照するに留める
 - コードと公開 API は変更しない。`docs/WT_HTTP3.md` は送信側の Reliable Size を記載しており、
@@ -99,8 +106,9 @@
 - `SessionClosed.reset_streams` の `WtStreamReset.reliable_size` が送信指示であることと、
   受信通知との役割差が `WebTransportEvent::StreamReset` の doc に書かれている
 - `StreamReset.final_size` の doc が方向依存を反映し、`Connection::account_wt_stream_reset` の扱いと一致している
-- `final_size = 0` が「Final Size を取得できない場合」と「実際の Final Size 0」を区別できないことを
-  doc に明記し、`crates/tokio-s2n-quic/src/internal/connection_state.rs` の `stream_reset_only` が
+- `final_size = 0` が「Final Size を取得できない場合」「実際の Final Size 0」
+  「ローカル検出の破棄」を区別できないことを doc に明記し、
+  `crates/tokio-s2n-quic/src/internal/connection_state.rs` の `stream_reset_only` が
   0 を渡す事実と矛盾しない
 - `final_size` の既存引用が一次資料に実在する節 (RFC 9000 Section 19.4 /
   draft-ietf-quic-reliable-stream-reset-11 Section 4) を指している
@@ -128,9 +136,10 @@
 ## 関連
 
 - 0235: 送信側 `SessionClosed` の RESET / STOP_SENDING 方向分離と `WtStreamReset.reliable_size` の
-  方向依存化を完了済み。本 issue は受信通知 `StreamReset` の doc のみを扱う
-- 0182: `src/` の WT draft 参照統一。本 issue と同じ `StreamReset` / `StreamStopSending` の doc ブロックを
-  触るため、0182 を draft-17 に refresh するか、0182 の対象からこの 2 variant を外してから実施する
+  方向依存化を完了済み。本 issue は受信通知 `StreamReset` の doc と、
+  `StreamReset` / `StreamStopSending` の variant 見出しのみを扱う
+- 0182: `src/` の WT draft 参照統一。0182 の対象から `StreamReset` / `StreamStopSending` を外し、
+  本 issue が draft-17 に更新する
 - 0229: WT ストリームのアプリ指定リセットオフセット (送信側、本 issue とは目的が異なる)
 - 0054: 受信 `final_size` と送信 `reliable_size` の先行決定
 

@@ -185,12 +185,37 @@ pub enum WebTransportEvent {
         /// データグラムペイロード
         payload: Vec<u8>,
     },
-    /// データストリームのリセット受信
-    /// (draft-ietf-webtrans-http3-15 Section 4.4)
+    /// データストリームのリセット受信またはローカル検出の破棄
+    /// (draft-ietf-webtrans-http3-17 Section 4.4)
     ///
-    /// WebTransport セッションに属するデータストリームに対して RESET_STREAM を
-    /// 受信した。アプリケーション層はセッション ID と application error code を
-    /// 元にアプリへ通知すること。
+    /// WebTransport セッションに属するデータストリームに対して
+    /// RESET_STREAM もしくは RESET_STREAM_AT を受信した、またはローカル検出の
+    /// 破棄を行った。アプリケーション層はセッション ID と application error code を
+    /// もとにアプリへ通知すること。
+    ///
+    /// 受信した Reliable Size はこのイベントに含めない。理由は次のとおり。
+    ///
+    /// - draft-ietf-webtrans-http3-17 Section 4.4 は送信者に
+    ///   `RESET_STREAM_AT` と Reliable Size の設定を要求するが、受信者へ
+    ///   受信した Reliable Size を引き渡すことは要求していない
+    /// - 固定依存の QUIC ライブラリは受信した Reliable Size を公開していない。
+    ///   値を供給できる経路がないフィールドを公開 API に追加しても、
+    ///   ライブラリとして動作を保証できないため追加しない
+    /// - Reliable Size は送信方向に WT ヘッダーがある場合だけヘッダー長を含み、
+    ///   0 も有効値である。複数の `RESET_STREAM_AT` / `RESET_STREAM` では
+    ///   最小値だけが有効であり、単純な対称フィールドとして扱えない
+    ///   (draft-ietf-quic-reliable-stream-reset-11 Section 5 / Section 5.2)
+    ///
+    /// `WebTransportEvent::SessionClosed.reset_streams` の
+    /// `WtStreamReset::reliable_size` は送信方向の `RESET_STREAM_AT` に設定する
+    /// 値であり、本イベントの受信通知とは役割が異なる。
+    /// `SessionClosed.stop_sending_streams` も STOP_SENDING の送信指示であり、
+    /// 受信した Reliable Size ではない。
+    ///
+    /// 将来、固定依存の QUIC ライブラリが受信 Reliable Size を公開し、
+    /// 受信アプリが宣言値そのものを必要とするユースケースが生じた場合は、
+    /// 本イベントへのフィールド追加と `Connection::stream_reset` の引数追加を
+    /// 破壊的変更として許容して再検討する。
     StreamReset {
         /// WebTransport セッション ID
         session_id: u64,
@@ -198,16 +223,24 @@ pub enum WebTransportEvent {
         stream_id: u64,
         /// QUIC application error code
         error_code: u64,
-        /// QUIC RESET_STREAM の final size (RFC 9000 Section 19.4)
+        /// QUIC RESET_STREAM / RESET_STREAM_AT の Final Size
+        /// (RFC 9000 Section 19.4 / draft-ietf-quic-reliable-stream-reset-11
+        /// Section 4)
         ///
-        /// `reset_stream_at` transport parameter がネゴシエートされている場合、
-        /// この値は stream header (stream type / signal value + session_id varint)
-        /// のバイト数以上であることが期待される (draft-ietf-webtrans-http3-15
-        /// Section 4.4)。
+        /// ピアから `RESET_STREAM` / `RESET_STREAM_AT` を受信し、Final Size を
+        /// 取得できた場合、ピアが送信方向に WT ヘッダーを送っていれば、この値は
+        /// stream header (stream type / signal value + session_id varint) の
+        /// バイト数以上になる。ローカル開始双方向ストリームの応答方向では
+        /// ピアは WT ヘッダーを送らないため、この限りではない
+        /// (draft-ietf-webtrans-http3-17 Section 4.3)。
+        ///
+        /// 0 は、QUIC ライブラリが Final Size を公開しない場合、バイトを
+        /// 送っていない実際の Final Size 0、ローカル検出の破棄のいずれかを表し、
+        /// これらを区別できない (RFC 9000 Section 4.5)。
         final_size: u64,
     },
     /// データストリームへの STOP_SENDING 受信
-    /// (draft-ietf-webtrans-http3-15 Section 4.4)
+    /// (draft-ietf-webtrans-http3-17 Section 4.4)
     StreamStopSending {
         /// WebTransport セッション ID
         session_id: u64,
