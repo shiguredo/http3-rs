@@ -1030,13 +1030,13 @@ impl Connection {
                 return Err(Error::ConnectionError(ErrorCode::ClosedCriticalStream));
             }
 
-            // WebTransport 単方向ストリームの FIN (初回チャンクに FIN が付いている場合)
-            if self.wt_uni_streams.remove(&stream_id).is_some() {
-                self.events
-                    .push_back(Event::WebTransport(WebTransportEvent::UniStreamEnd {
-                        stream_id,
-                    }));
-            }
+            // WebTransport 単方向ストリームの FIN (初回チャンクに FIN が付いている場合)。
+            // Pending の FIN 記録、Established のクレジット回復・受信量追跡の削除・
+            // UniStreamEnd 発火を handle_wt_uni_stream_fin に集約する。
+            // 非 WT / 未登録ストリームでは false を返すだけで、イベントは発火しない。
+            self.handle_wt_uni_stream_fin(stream_id);
+            // session ID varint が未完のまま FIN が到着した場合の後始末。
+            // 登録済みストリームは resolve 済みで pending には残っていない。
             self.pending_wt_uni_streams.remove(&stream_id);
         }
 

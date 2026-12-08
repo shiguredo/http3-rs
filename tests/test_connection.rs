@@ -849,7 +849,9 @@ fn control_stream_wt_stream_before_settings_is_missing_settings() {
 mod webtransport_buffering {
     use super::*;
     use shiguredo_http3::webtransport::stream::StreamHeader;
-    use shiguredo_http3::webtransport::{Datagram, DraftVersion, ErrorCode as WtErrorCode};
+    use shiguredo_http3::webtransport::{
+        Capsule, Datagram, DraftVersion, ErrorCode as WtErrorCode,
+    };
 
     /// 本モジュールのテストで使うセッション ID
     ///
@@ -981,9 +983,19 @@ mod webtransport_buffering {
 
     impl WtPair {
         fn new() -> Self {
-            let mut server = ServerConnection::new(
-                Settings::new().enable_webtransport_server(wt_draft17_settings()),
-            );
+            Self::with_settings(wt_draft17_settings())
+        }
+
+        /// 単方向ストリーム上限だけを変更した接続ペアを作る
+        fn with_uni_stream_limit(limit: u64) -> Self {
+            Self::with_settings(wt_draft17_settings().wt_initial_max_streams_uni(
+                VarInt::new(limit).expect("テスト用の単方向ストリーム上限が VarInt に収まること"),
+            ))
+        }
+
+        fn with_settings(wt_settings: webtransport::Settings) -> Self {
+            let mut server =
+                ServerConnection::new(Settings::new().enable_webtransport_server(wt_settings));
             server
                 .set_control_stream_id(3)
                 .expect("テスト用の制御ストリーム設定に成功すること");
@@ -994,9 +1006,8 @@ mod webtransport_buffering {
                 .take_stream_data(3)
                 .expect("テスト用のサーバー SETTINGS 取得に成功すること");
 
-            let mut client = ClientConnection::new(
-                Settings::new().enable_webtransport_client(wt_draft17_settings()),
-            );
+            let mut client =
+                ClientConnection::new(Settings::new().enable_webtransport_client(wt_settings));
             client
                 .set_control_stream_id(2)
                 .expect("テスト用の制御ストリーム設定に成功すること");
@@ -1747,6 +1758,238 @@ mod webtransport_buffering {
         assert_uni_stream_delivery(&events, new_uni_stream_id, session_id, b"uni-after");
         assert_no_session_closed(&events);
         assert_bidi_stream_delivery(&events, new_bidi_stream_id, session_id, b"bidi-after");
+        assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn server_pending_session_first_chunk_fin_uni_is_delivered_after_established() {
+        // 最初のチャンクに FIN が付いた単方向ストリームを Pending セッションへ
+        // 到着させても、確立前に Open / Data / End を発火せず、確立後に
+        // Open → Data → End の順で配送されること
+        // (draft-ietf-webtrans-http3-17 Section 4.2 / 4.6)。
+        let mut pair = WtPair::with_uni_stream_limit(1);
+        pair.deliver_client_settings();
+
+        let stream_id = 6;
+        pair.server
+            .feed_stream(stream_id, &uni_stream_bytes(SESSION_ID, b"first-fin"), true)
+            .expect("先頭チャンク FIN の uni ストリームが保留されること");
+        let pre_connect_events = pair
+            .server
+            .drain_events()
+            .expect("テスト用のサーバーイベント取得に成功すること");
+        assert!(
+            pre_connect_events.is_empty(),
+            "セッション確立前に Open / Data / End を発火しないこと: {pre_connect_events:?}"
+        );
+
+        let (session_id, connect_events) = pair.send_connect();
+        assert_eq!(session_id, SESSION_ID);
+        assert_no_stream_delivery(&connect_events);
+
+        pair.establish(session_id);
+        let events = pair
+            .server
+            .drain_events()
+            .expect("テスト用のサーバーイベント取得に成功すること");
+        assert!(
+            matches!(
+                events.first(),
+                Some(Event::WebTransport(WebTransportEvent::SessionEstablished {
+                    session_id: established_id,
+                    ..
+                })) if *established_id == session_id
+            ),
+            "SessionEstablished が最初のイベントであること: {events:?}"
+        );
+        assert_session_established(&events, session_id);
+        assert_uni_stream_delivery(&events, stream_id, session_id, b"first-fin");
+        assert_no_session_closed(&events);
+
+        // 確立後の配送でクレジットも回復していること。初期上限 1 なので
+        // 1 本の終了で maximum=2 の WT_MAX_STREAMS が生成される。
+        let capsules = pair.server.take_wt_pending_capsules(session_id);
+        assert!(
+            capsules.iter().any(|capsule| matches!(
+                capsule,
+                Capsule::MaxStreams {
+                    bidirectional: false,
+                    maximum: 2,
+                }
+            )),
+            "Pending 確立後にも WT_MAX_STREAMS (uni, maximum=2) が生成されること: {capsules:?}"
+        );
+
+        // クレジット回復後に次の uni ストリームを受け付けられること。
+        let next_stream_id = 10;
+        pair.server
+            .feed_stream(
+                next_stream_id,
+                &uni_stream_bytes(session_id, b"next-uni"),
+                false,
+            )
+            .expect("確立後の次の uni ストリームが受理されること");
+        pair.server
+            .feed_stream(next_stream_id, &[], true)
+            .expect("確立後の次の uni ストリームの FIN が受理されること");
+        let events = pair
+            .server
+            .drain_events()
+            .expect("テスト用のサーバーイベント取得に成功すること");
+        assert_uni_stream_delivery(&events, next_stream_id, session_id, b"next-uni");
+        assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn server_established_first_chunk_fin_uni_recovers_max_streams() {
+        // 初期単方向ストリーム上限 1 の Established セッションで、先頭チャンク FIN の
+        // uni ストリームを閉じたときに WT_MAX_STREAMS が回復し、次の uni を
+        // 受理できること (draft-ietf-webtrans-http3-17 Section 5.6)。
+        let mut pair = WtPair::with_uni_stream_limit(1);
+        pair.deliver_client_settings();
+        let (session_id, _) = pair.send_connect();
+        pair.establish(session_id);
+
+        let stream_id = 6;
+        pair.server
+            .feed_stream(stream_id, &uni_stream_bytes(session_id, b"first-fin"), true)
+            .expect("先頭チャンク FIN の uni ストリームが受理されること");
+        let events = pair
+            .server
+            .drain_events()
+            .expect("テスト用のサーバーイベント取得に成功すること");
+        assert_uni_stream_delivery(&events, stream_id, session_id, b"first-fin");
+        assert_no_session_closed(&events);
+
+        let capsules = pair.server.take_wt_pending_capsules(session_id);
+        assert!(
+            capsules.iter().any(|capsule| matches!(
+                capsule,
+                Capsule::MaxStreams {
+                    bidirectional: false,
+                    maximum: 2,
+                }
+            )),
+            "FIN 後に WT_MAX_STREAMS (uni, maximum=2) が生成されること: {capsules:?}"
+        );
+
+        // 回復したクレジットで次の uni ストリームを受け付けられること。
+        let next_stream_id = 10;
+        pair.server
+            .feed_stream(
+                next_stream_id,
+                &uni_stream_bytes(session_id, b"next-uni"),
+                false,
+            )
+            .expect("回復後の次の uni ストリームが受理されること");
+        pair.server
+            .feed_stream(next_stream_id, &[], true)
+            .expect("回復後の次の uni ストリームの FIN が受理されること");
+        let events = pair
+            .server
+            .drain_events()
+            .expect("テスト用のサーバーイベント取得に成功すること");
+        assert_uni_stream_delivery(&events, next_stream_id, session_id, b"next-uni");
+        assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn client_pending_session_first_chunk_fin_uni_is_delivered_after_established() {
+        // サーバー開始 uni ストリームの先頭チャンク FIN でも、クライアントの
+        // Pending 中はイベントを発火せず、2xx 受信後に Open → Data → End を
+        // 配送すること (クライアント側の方向対称性)。
+        let mut pair = WtPair::new();
+        pair.deliver_client_settings();
+        let (session_id, connect_events) = pair.send_connect();
+        assert_no_stream_delivery(&connect_events);
+        let response = pair.send_response(session_id);
+
+        let stream_id = 7;
+        pair.client
+            .feed_stream(
+                stream_id,
+                &uni_stream_bytes(session_id, b"server-first-fin"),
+                true,
+            )
+            .expect("2xx 前のサーバー開始 uni ストリームが保留されること");
+        let events = pair
+            .client
+            .drain_events()
+            .expect("テスト用のクライアントイベント取得に成功すること");
+        assert!(
+            events.is_empty(),
+            "2xx 受信前に Open / Data / End を発火しないこと: {events:?}"
+        );
+
+        let events = pair.feed_response(session_id, &response);
+        assert!(
+            matches!(
+                events.first(),
+                Some(Event::WebTransport(WebTransportEvent::SessionEstablished {
+                    session_id: established_id,
+                    ..
+                })) if *established_id == session_id
+            ),
+            "SessionEstablished が最初のイベントであること: {events:?}"
+        );
+        assert_session_established(&events, session_id);
+        assert_uni_stream_delivery(&events, stream_id, session_id, b"server-first-fin");
+        assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn client_established_first_chunk_fin_uni_recovers_max_streams() {
+        // クライアント Established でサーバー開始 uni の先頭チャンク FIN を受けたとき、
+        // Open → Data → End と WT_MAX_STREAMS の回復、次の uni の受理を検証する
+        // (サーバー側の Established テストと対称)。
+        let mut pair = WtPair::with_uni_stream_limit(1);
+        pair.deliver_client_settings();
+        let (session_id, _) = pair.send_connect();
+        pair.establish(session_id);
+
+        let stream_id = 7;
+        pair.client
+            .feed_stream(
+                stream_id,
+                &uni_stream_bytes(session_id, b"server-first-fin"),
+                true,
+            )
+            .expect("確立後のサーバー開始 uni ストリームが受理されること");
+        let events = pair
+            .client
+            .drain_events()
+            .expect("テスト用のクライアントイベント取得に成功すること");
+        assert_uni_stream_delivery(&events, stream_id, session_id, b"server-first-fin");
+        assert_no_session_closed(&events);
+
+        let capsules = pair.client.take_wt_pending_capsules(session_id);
+        assert!(
+            capsules.iter().any(|capsule| matches!(
+                capsule,
+                Capsule::MaxStreams {
+                    bidirectional: false,
+                    maximum: 2,
+                }
+            )),
+            "クライアント側でも FIN 後に WT_MAX_STREAMS (uni, maximum=2) が生成されること: {capsules:?}"
+        );
+
+        let next_stream_id = 11;
+        pair.client
+            .feed_stream(
+                next_stream_id,
+                &uni_stream_bytes(session_id, b"next-server-uni"),
+                false,
+            )
+            .expect("回復後の次のサーバー開始 uni ストリームが受理されること");
+        pair.client
+            .feed_stream(next_stream_id, &[], true)
+            .expect("回復後の次のサーバー開始 uni ストリームの FIN が受理されること");
+        let events = pair
+            .client
+            .drain_events()
+            .expect("テスト用のクライアントイベント取得に成功すること");
+        assert_uni_stream_delivery(&events, next_stream_id, session_id, b"next-server-uni");
         assert_no_session_closed(&events);
     }
 
