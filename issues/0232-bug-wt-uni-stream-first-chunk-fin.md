@@ -1,7 +1,7 @@
 # 最初のチャンクに FIN が付いた WebTransport 単方向ストリームで終了処理が欠ける
 
 - Created: 2026-11-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-08
 - Branch: feature/fix-wt-uni-stream-first-chunk-fin
 - Polished: 2026-12-08
 - Refreshed: 2026-11-14
@@ -105,7 +105,6 @@ Pending では確立後の終了処理、Established ではフロー制御クレ
 
 ## 関連ファイル
 
-- `src/connection/mod.rs`: `handle_new_unidirectional_stream`、`handle_wt_uni_stream_fin` 呼び出し
 - `src/connection/wt_stream.rs`: `handle_wt_uni_stream_fin`、
   `resolve_wt_uni_stream_session_id`
 - `src/connection/wt_session.rs`: `deliver_buffered_streams`
@@ -125,3 +124,30 @@ Pending では確立後の終了処理、Established ではフロー制御クレ
 - 同 Section 4.6 (L910): 確立までのバッファリング SHOULD (L926-927)
 - 同 Section 5.6 (L1266): `WT_MAX_STREAMS` カプセルの送信 SHOULD (L1277-1279)
 - `refs/quic/rfc9000.txt` Section 19.8: STREAM の FIN
+
+## 解決方法
+
+- `handle_new_unidirectional_stream` の初回チャンク FIN 処理を
+  `handle_wt_uni_stream_fin` の呼び出しへ置き換え、状態別の終了処理を集約した。
+  - Pending: `mark_buffered_stream_fin` で FIN を記録し、`UniStreamEnd` は
+    セッション確立後の `deliver_buffered_streams` で配送する。
+  - Established: `on_remote_stream_closed(false)`、`remove_stream_received_data`、
+    `UniStreamEnd` を `handle_wt_uni_stream_fin` 経由で行う。
+- `pending_wt_uni_streams.remove` は session ID varint が未完のまま FIN が到着した
+  場合の後始末として維持した。
+- 公開 API 経由のテストを追加した。
+  - サーバー Pending の初回チャンク FIN: 確立前イベントなし、確立後
+    `SessionEstablished` → `UniStreamOpen` → `UniStreamData` → `UniStreamEnd`、
+    `WT_MAX_STREAMS` 回復、次の uni 受理。
+  - サーバー Established の初回チャンク FIN: Open → Data → End、
+    `WT_MAX_STREAMS` (uni, maximum=2)、次の uni 受理。
+  - クライアント Pending の初回チャンク FIN: 2xx 前イベントなし、確立後
+    Open → Data → End。
+  - クライアント Established の初回チャンク FIN: Open → Data → End、
+    `WT_MAX_STREAMS` (uni, maximum=2)、次のサーバー開始 uni 受理。
+- `WtPair::with_uni_stream_limit` を追加し、初期単方向ストリーム上限 1 の
+  クレジット回復を検証できるようにした。
+- `cargo fmt --all -- --check`、
+  `cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、
+  `cargo test --workspace --exclude interop_h3 --exclude interop_wt` が通る。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
