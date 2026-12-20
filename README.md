@@ -350,8 +350,8 @@ cargo run -p wt_server -- --listen 127.0.0.1:4443
 - RFC 9220 - Bootstrapping WebSockets with HTTP/3
   - <https://datatracker.ietf.org/doc/html/rfc9220>
   - HTTP/3 における拡張 CONNECT の適用
-- draft-ietf-webtrans-overview-13 - WebTransport Protocol Framework
-  - <https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-overview-13>
+- draft-ietf-webtrans-overview-14 - WebTransport Protocol Framework
+  - <https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-overview-14>
 - draft-ietf-webtrans-http3-17 - WebTransport over HTTP/3
   - <https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17>
 
