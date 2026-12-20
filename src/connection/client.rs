@@ -1,6 +1,6 @@
 //! HTTP/3 クライアント接続
 
-use crate::error::Error;
+use crate::error::{Error, WtStreamResetError};
 use crate::event::Event;
 use crate::qpack::Header;
 use crate::settings::Settings;
@@ -237,6 +237,17 @@ impl ClientConnection {
         stream_id: u64,
     ) -> Result<(), Error> {
         self.inner.register_local_wt_stream(session_id, stream_id)
+    }
+
+    /// WebTransport データストリームの送信側リセットで使う Reliable Size を計算する
+    ///
+    /// [`Connection::wt_stream_reset_reliable_size`] と同じ条件で計算する。
+    pub fn wt_stream_reset_reliable_size(
+        &self,
+        stream_id: u64,
+        offset: u64,
+    ) -> Result<u64, WtStreamResetError> {
+        self.inner.wt_stream_reset_reliable_size(stream_id, offset)
     }
 
     /// 0-RTT 再開時の前回接続のピア WebTransport SETTINGS を注入する
