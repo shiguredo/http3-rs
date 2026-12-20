@@ -2,7 +2,9 @@
 //! (draft-ietf-webtrans-http3-15 Section 4)
 
 use pbt::strategies::sample_varint_raw_in;
-use shiguredo_http3::webtransport::{StreamHeader, stream_type};
+use shiguredo_http3::VarInt;
+use shiguredo_http3::WtStreamResetError;
+use shiguredo_http3::webtransport::{StreamHeader, reliable_size_for_reset, stream_type};
 
 /// 有効なセッション ID (client-initiated bidirectional stream ID: id % 4 == 0)
 fn valid_session_id(ctx: &mut noprop::TestCaseContext) -> u64 {
@@ -258,6 +260,33 @@ fn prop_bidirectional_header_invalid_type_fails() -> noprop::TestResult {
 
         let result = StreamHeader::decode_bidirectional(&buf);
         assert!(result.is_none(), "Invalid signal value should fail decode");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+// =============================================================================
+// RESET_STREAM_AT の Reliable Size 計算
+// (draft-ietf-webtrans-http3-17 Section 4.4)
+// =============================================================================
+
+/// Property: ヘッダー長とアプリケーション指定オフセットの和が QUIC varint の
+/// 範囲に収まる場合は和を返し、超える場合は範囲外エラーを返す
+#[test]
+fn prop_reliable_size_for_reset() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("PROP_WEBTRANSPORT_STREAM_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(256, |ctx| {
+        // WT ヘッダー長は 2 バイト以上、varint 長は最大 8 バイトなので 0..=10 で十分
+        let header_len = noprop::sample_u64_in(ctx, 0..=10);
+        let offset = sample_varint_raw_in(ctx, 0..=u64::MAX);
+        let expected = header_len
+            .checked_add(offset)
+            .filter(|reliable_size| *reliable_size <= VarInt::MAX.get());
+        assert_eq!(
+            reliable_size_for_reset(header_len, offset),
+            expected.ok_or(WtStreamResetError::ReliableSizeOutOfRange)
+        );
         Ok(())
     })?;
     Ok(())

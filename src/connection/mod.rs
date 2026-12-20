@@ -2785,6 +2785,7 @@ fn is_no_body_status(headers: &[Header]) -> bool {
 mod tests {
     use super::*;
     use crate::WtSetupError;
+    use crate::WtStreamResetError;
     use crate::webtransport::error::ErrorCode as WtErrorCode;
     use wt_types::WT_MAX_PENDING_SESSIONS;
 
@@ -6237,6 +6238,157 @@ mod tests {
             stop_sending_streams,
             vec![2, 4],
             "ピア開始 uni と bidi が STOP_SENDING 対象に含まれること"
+        );
+    }
+
+    #[test]
+    fn test_wt_stream_reset_reliable_size_local_streams() {
+        // ローカル開始 bidi / uni は送信方向に WT ヘッダーがあるため、
+        // Reliable Size はヘッダー長にアプリケーション指定オフセットを加えた値になる
+        // (draft-ietf-webtrans-http3-17 Section 4.4)。
+        let mut server = make_server_with_established_wt_session(0);
+        server
+            .register_local_wt_stream(0, 1)
+            .expect("ローカル bidi の登録に成功すること");
+        server
+            .register_local_wt_stream(0, 7)
+            .expect("ローカル uni の登録に成功すること");
+
+        // session_id = 0 の WT ヘッダーは 3 バイト (signal value 2B + session_id 1B)
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(1, 0)
+                .expect("Reliable Size を計算できること"),
+            3
+        );
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(1, 5)
+                .expect("Reliable Size を計算できること"),
+            8
+        );
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(7, 0)
+                .expect("Reliable Size を計算できること"),
+            3
+        );
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(7, 64)
+                .expect("Reliable Size を計算できること"),
+            67
+        );
+
+        // session_id が 64 以上になると session_id の varint 長が 2 バイトになる
+        let mut server = make_server_with_established_wt_session(64);
+        server
+            .register_local_wt_stream(64, 1)
+            .expect("ローカル bidi の登録に成功すること");
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(1, 0)
+                .expect("Reliable Size を計算できること"),
+            4,
+            "session_id が 2 バイトの場合は WT ヘッダー長が 4 バイトになること"
+        );
+    }
+
+    #[test]
+    fn test_wt_stream_reset_reliable_size_peer_streams() {
+        // ピア開始 bidi の応答方向には WT ヘッダーがないため、Reliable Size は
+        // アプリケーション指定オフセットそのものになる。ピア開始 uni には
+        // ローカルの送信方向がないため計算できない
+        // (draft-ietf-webtrans-http3-17 Section 4.3 / Section 4.4)。
+        let mut server = make_server_with_established_wt_session(0);
+        server
+            .feed_stream(4, &[0x40, 0x41, 0x00], false)
+            .expect("ピア開始 bidi のヘッダー受信に成功すること");
+        server
+            .feed_stream(2, &[0x40, 0x54, 0x00], false)
+            .expect("ピア開始 uni のヘッダー受信に成功すること");
+
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(4, 0)
+                .expect("Reliable Size を計算できること"),
+            0
+        );
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(4, 10)
+                .expect("Reliable Size を計算できること"),
+            10
+        );
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(2, 0),
+            Err(WtStreamResetError::NoSendDirection(2)),
+            "ピア開始 uni にはローカルの送信方向がないこと"
+        );
+
+        // ピア開始 bidi は FIN 後も応答方向のリセットができる。ヘッダー長は 0 のまま
+        server
+            .feed_stream(4, &[], true)
+            .expect("ピア開始 bidi の FIN 受信に成功すること");
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(4, 7)
+                .expect("FIN 後も Reliable Size を計算できること"),
+            7
+        );
+    }
+
+    #[test]
+    fn test_wt_stream_reset_reliable_size_rejects_invalid_input() {
+        // 未登録のローカル開始ストリームと、QUIC varint の範囲を超える
+        // Reliable Size を拒否する (draft-ietf-webtrans-http3-17 Section 4.4 /
+        // draft-ietf-quic-reliable-stream-reset-11 Section 4)。
+        let mut server = make_server_with_established_wt_session(0);
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(5, 0),
+            Err(WtStreamResetError::StreamNotRegistered(5)),
+            "登録されていないローカル開始 bidi は計算できないこと"
+        );
+
+        // ピア開始 bidi は登録がなくてもヘッダー長 0 として計算できる
+        let max = crate::VarInt::MAX.get();
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(4, max)
+                .expect("VarInt の最大値ちょうどは計算できること"),
+            max
+        );
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(4, max + 1),
+            Err(WtStreamResetError::ReliableSizeOutOfRange),
+            "VarInt の最大値を超えるオフセットは拒否すること"
+        );
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(4, u64::MAX),
+            Err(WtStreamResetError::ReliableSizeOutOfRange),
+            "u64::MAX のオフセットは拒否すること"
+        );
+
+        // ローカル開始 bidi はヘッダー長 3 バイトを加えるため、境界が 3 バイト分
+        // 手前にずれる
+        server
+            .register_local_wt_stream(0, 1)
+            .expect("ローカル bidi の登録に成功すること");
+        assert_eq!(
+            server
+                .wt_stream_reset_reliable_size(1, max - 3)
+                .expect("ヘッダー長を加えても最大値に収まること"),
+            max
+        );
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(1, max - 2),
+            Err(WtStreamResetError::ReliableSizeOutOfRange),
+            "ヘッダー長を加えると最大値を超えること"
+        );
+        assert_eq!(
+            server.wt_stream_reset_reliable_size(1, u64::MAX),
+            Err(WtStreamResetError::ReliableSizeOutOfRange),
+            "加算オーバーフローするオフセットは拒否すること"
         );
     }
 

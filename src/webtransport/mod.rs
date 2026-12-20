@@ -56,5 +56,5 @@ pub use session::{
 pub use settings::Settings;
 pub use stream::{
     BIDIRECTIONAL_SIGNAL_VALUE, ClassifiedUniStream, Stream, StreamHeader, StreamHeaderDecodeError,
-    UNIDIRECTIONAL_STREAM_TYPE, classify_uni_stream_checked, stream_type,
+    UNIDIRECTIONAL_STREAM_TYPE, classify_uni_stream_checked, reliable_size_for_reset, stream_type,
 };

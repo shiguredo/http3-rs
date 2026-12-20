@@ -16,7 +16,6 @@ use crate::varint::VarInt;
 /// - ローカル開始双方向 / ローカル開始単方向: WT ヘッダー長
 ///   (開始側であるローカルが、セッション終了までにヘッダーを送信済みであること)
 /// - ピア開始双方向の応答方向: 0
-///   (アプリケーション指定オフセットを導入した場合はオフセットのみ)
 ///   (WT ヘッダーは双方向ストリームの開始側だけが送る。
 ///   draft-ietf-webtrans-http3-17 Section 4.3)
 /// - バッファ済み双方向ストリーム: 0
@@ -109,9 +108,10 @@ pub enum WebTransportEvent {
     ///
     /// ピア開始双方向ストリームの応答方向には WT ヘッダーがないため、
     /// `reset_streams` の `reliable_size` は 0 になる
-    /// (アプリケーション指定オフセットを導入した場合はオフセットのみ)
     /// (draft-ietf-quic-reliable-stream-reset Section 4 の FRAME_ENCODING_ERROR を
     /// 避ける)。
+    /// セッション終了ではアプリケーション指定オフセットを使わない。個別ストリームの
+    /// 送信側中断では `Connection::wt_stream_reset_reliable_size` で計算する。
     SessionClosed {
         /// セッション ID (CONNECT ストリーム ID)
         session_id: u64,

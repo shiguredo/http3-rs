@@ -269,6 +269,8 @@ WebTransport を有効にするには、`Settings::enable_webtransport_server` �
 
 本文版は draft-17 の仕様本文で定義された版です。draft-15 / 16 の `0x2c7cf000` とは別のコードポイントを使うため、SETTINGS で区別できます。
 
+draft-17 のアプリケーション指定オフセットに対応する Reliable Size は `Connection::wt_stream_reset_reliable_size` / `webtransport::reliable_size_for_reset` で計算できます。`RESET_STREAM_AT` の送出は QUIC 統合層の責務で、`tokio-s2n-quic` と `tokio-ngtcp2` は下位 API の制約により未対応です。
+
 draft ごとの差分とバージョンネゴシエーションの詳細は [`docs/WT_HTTP3.md`](docs/WT_HTTP3.md) を参照してください。
 
 ### Capsule Protocol

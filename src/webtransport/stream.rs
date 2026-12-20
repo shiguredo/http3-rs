@@ -2,6 +2,7 @@
 //!
 //! WebTransport データストリームの管理を提供。
 
+use crate::error::WtStreamResetError;
 use crate::varint::{self, VarInt};
 
 /// WebTransport 単方向ストリームタイプ (0x54)
@@ -207,6 +208,28 @@ impl StreamHeader {
         // シグナル値/ストリームタイプ + セッション ID
         BIDI_SIGNAL_VARINT.encoded_len() + session_id_to_varint(self.session_id).encoded_len()
     }
+}
+
+/// WebTransport データストリームの送信側リセットで使う Reliable Size を計算する
+///
+/// `header_len` は送信方向に存在する WT ヘッダーの長さ、`offset` はアプリケーションが
+/// 配送を保証する WT ペイロード先頭からのバイト数である。`header_len + offset` を
+/// `RESET_STREAM_AT` の Reliable Size として返す
+/// (draft-ietf-webtrans-http3-17 Section 4.4)。
+///
+/// ピア開始双方向ストリームの応答方向のように送信方向に WT ヘッダーがない場合は、
+/// `header_len` に `0` を渡す。
+///
+/// 加算結果が QUIC varint の最大値 (`2^62 - 1`) を超える場合は
+/// [`WtStreamResetError::ReliableSizeOutOfRange`] を返す。Final Size を超えるかどうかは
+/// 送信済みバイト数を管理する QUIC 層が検証する。
+pub fn reliable_size_for_reset(header_len: u64, offset: u64) -> Result<u64, WtStreamResetError> {
+    let reliable_size = header_len
+        .checked_add(offset)
+        .ok_or(WtStreamResetError::ReliableSizeOutOfRange)?;
+    VarInt::new(reliable_size)
+        .map(VarInt::get)
+        .map_err(|_| WtStreamResetError::ReliableSizeOutOfRange)
 }
 
 /// WebTransport ストリーム
