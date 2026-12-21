@@ -12,7 +12,7 @@
 ## 現状
 
 - `examples/wt_server/src/webtransport.rs` は `set_webtransport_transport_verified(true, false)` を呼び、`reset_stream_at_supported` を `false` 固定にしている
-- `examples/wt_server/README.md` は「s2n-quic 1.91 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない」ため draft-02 / 07 クライアントにしか接続できないと明記している (Cargo.lock の固定版は 1.92.0)
+- `examples/wt_server/README.md` は「s2n-quic 1.92 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない」ため draft-02 / 07 クライアントにしか接続できないと明記している
 - `src/connection/wt_session.rs` のサーバー側検証は、ネゴシエートした draft が `reset_stream_at` を要求する場合に CONNECT を `H3_MESSAGE_ERROR` で拒否する
 - sans-I/O 層の transport parameter 伝達 API は `issues/pending/0016-design-transport-parameter-api.md` で別途検討中
 - tobi リポジトリの `examples/wt_server` は `tobi_quic::Connection::peer_supports_reset_stream_at` と `reset_stream_at` を使い、draft-17 まで対応している

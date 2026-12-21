@@ -244,8 +244,8 @@ draft-17 の仕様は、その本文で定義された版 (本文版) と、そ�
 - Final Size を超えるオフセット、再リセット時の Reliable Size の増加、エラーコードの一貫性は QUIC 層が検証する。sans-I/O 層は加算オーバーフローと QUIC varint の値域超過を `WtStreamResetError` で拒否する
 - 下位 QUIC API が `RESET_STREAM_AT` を送出できない統合層では、オフセット付きリセットは利用できない
   - `shiguredo_ngtcp2_tokio` (固定依存 `2026.1.0-canary.4`) の `reset_stream_reliable` はストリーム ID とエラーコードだけを受け取り、アプリケーション指定オフセットを指定できない
-  - s2n-quic 1.91 は `RESET_STREAM_AT` の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない
-  - `tobi-quic` は `Connection::peer_supports_reset_stream_at` と `reset_stream_at`、`SendStream::reset_stream_at` を公開している。`tobi-webtransport` は WT ヘッダー長だけの `RESET_STREAM_AT` を実装しており、オフセット付きリセットは別リポジトリ側で追加する
+  - s2n-quic 1.92 は `RESET_STREAM_AT` の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない
+  - `tobi-quic` は `Connection::peer_supports_reset_stream_at` と `reset_stream_at`、`SendStream::reset_stream_at` を公開している。`tobi-webtransport` は `WtSendStream::reset_with_offset` / `WtBidirectionalStream::reset_with_offset` でオフセット付きリセットを提供する
 - 中継機能は本リポジトリにない。中継時の Reliable Size 補正は対象外
 - 範囲外のエラーコードをアプリケーションエラーコードへ変換しない動作は実装済み (`ApplicationErrorCode::from_http3_code` が `None` を返し、`webtransport::Error::from_http3_code` が未知コードを `Error::Unknown` として保持する)
 
@@ -452,7 +452,7 @@ draft-14 以降ではセッションレベルのフロー制御が追加され�
 
 - `shiguredo_http3` は RESET_STREAM_AT の Reliable Size を決めるための WT ストリームのヘッダー長を上位層へ提供する (`Connection::wt_stream_header_len`)。個別ストリームの送信側中断では、送信方向の WT ヘッダー長とアプリケーション指定オフセットから `Connection::wt_stream_reset_reliable_size` / `webtransport::reliable_size_for_reset` で Reliable Size を計算できる。ヘッダーは双方向ストリームの開始側だけが送るため、ピア開始双方向ストリームの応答方向ではヘッダー長を加えずオフセットのみとする (`WtStreamReset::reliable_size`)。RESET_STREAM_AT フレームの送出自体は QUIC 層 (統合層) の責務である
 - QUIC 層が RESET_STREAM_AT を公開していない場合、統合層は通常の RESET_STREAM を使うしかなく、この MUST を満たせない。接続自体は維持し、既知の制限として扱う。
-- `examples/wt_server` が使う s2n-quic 1.91 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` トランスポートパラメータを取得する API も公開していない。そのため `examples/wt_server` は `reset_stream_at` 非対応 (`false` 固定) で動作する。`shiguredo_http3` は、ネゴシエートした draft が `reset_stream_at` を要求する場合に CONNECT を `H3_MESSAGE_ERROR` で拒否するため (`src/connection/wt_session.rs` の `validate_wt_connect_request_server`)、`examples/wt_server` に接続できるのは `reset_stream_at` を要求しない draft-02 / draft-07 クライアントに限られる。draft-14 / 15 / 16 / 17 クライアントとの接続は、s2n-quic が両 API を公開して `reset_stream_at` 対応へ切り替えるまで行えない。
+- `examples/wt_server` が使う s2n-quic 1.92 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` トランスポートパラメータを取得する API も公開していない。そのため `examples/wt_server` は `reset_stream_at` 非対応 (`false` 固定) で動作する。`shiguredo_http3` は、ネゴシエートした draft が `reset_stream_at` を要求する場合に CONNECT を `H3_MESSAGE_ERROR` で拒否するため (`src/connection/wt_session.rs` の `validate_wt_connect_request_server`)、`examples/wt_server` に接続できるのは `reset_stream_at` を要求しない draft-02 / draft-07 クライアントに限られる。draft-14 / 15 / 16 / 17 クライアントとの接続は、s2n-quic が両 API を公開して `reset_stream_at` 対応へ切り替えるまで行えない。
 
 ### 8.2 TLS キーイングマテリアルエクスポーター
 
