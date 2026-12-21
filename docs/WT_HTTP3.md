@@ -245,7 +245,7 @@ draft-17 の仕様は、その本文で定義された版 (本文版) と、そ�
 - 下位 QUIC API が `RESET_STREAM_AT` を送出できない統合層では、オフセット付きリセットは利用できない
   - `shiguredo_ngtcp2_tokio` (固定依存 `2026.1.0-canary.4`) の `reset_stream_reliable` はストリーム ID とエラーコードだけを受け取り、アプリケーション指定オフセットを指定できない
   - s2n-quic 1.92 は `RESET_STREAM_AT` の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない
-  - `tobi-quic` は `Connection::peer_supports_reset_stream_at` と `reset_stream_at`、`SendStream::reset_stream_at` を公開している。`tobi-webtransport` は `WtSendStream::reset_with_offset` / `WtBidirectionalStream::reset_with_offset` でオフセット付きリセットを提供する
+  - `tobi-quic` は `Connection::peer_supports_reset_stream_at` と `reset_stream_at`、`SendStream::reset_stream_at` を公開している
 - 中継機能は本リポジトリにない。中継時の Reliable Size 補正は対象外
 - 範囲外のエラーコードをアプリケーションエラーコードへ変換しない動作は実装済み (`ApplicationErrorCode::from_http3_code` が `None` を返し、`webtransport::Error::from_http3_code` が未知コードを `Error::Unknown` として保持する)
 
