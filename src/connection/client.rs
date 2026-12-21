@@ -336,6 +336,21 @@ mod tests {
         client
             .register_local_wt_stream(0, 4)
             .expect("test must succeed");
+
+        // 登録したストリームは送信方向に WT ヘッダーがあるため、
+        // Reliable Size はヘッダー長 + オフセットになる
+        assert_eq!(
+            client
+                .wt_stream_reset_reliable_size(4, 0)
+                .expect("test must succeed"),
+            3
+        );
+        assert_eq!(
+            client
+                .wt_stream_reset_reliable_size(4, 5)
+                .expect("test must succeed"),
+            8
+        );
     }
 
     #[test]

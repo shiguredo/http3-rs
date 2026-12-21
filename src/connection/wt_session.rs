@@ -486,7 +486,10 @@ impl Connection {
                     // FRAME_ENCODING_ERROR で接続を閉じる
                     // (draft-ietf-quic-reliable-stream-reset Section 4)。
                     let reliable_size = if local_bidi || local_uni {
-                        self.wt_stream_header_len(sid)
+                        // 登録済みのローカル開始ストリームは WT ヘッダー長を
+                        // Reliable Size に使う。
+                        self.wt_stream_reset_reliable_size(sid, 0)
+                            .expect("registered local WT stream must have a reliable size")
                     } else {
                         0
                     };
