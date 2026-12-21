@@ -219,6 +219,40 @@ impl fmt::Display for WtSetupError {
     }
 }
 
+/// WebTransport データストリームの送信側リセットで使う Reliable Size の計算エラー
+///
+/// `RESET_STREAM_AT` の Reliable Size は、送信方向に存在する WT ヘッダー長と
+/// アプリケーション指定オフセットの和になる
+/// (draft-ietf-webtrans-http3-17 Section 4.4)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WtStreamResetError {
+    /// ローカル開始ストリームが WebTransport データストリームとして登録されていない
+    StreamNotRegistered(u64),
+    /// ローカルに送信方向がない (ピア開始単方向ストリーム)
+    NoSendDirection(u64),
+    /// Reliable Size が QUIC varint の最大値 (`2^62 - 1`) を超える
+    ReliableSizeOutOfRange,
+}
+
+impl fmt::Display for WtStreamResetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamNotRegistered(id) => {
+                write!(f, "webtransport stream is not registered: {id}")
+            }
+            Self::NoSendDirection(id) => {
+                write!(f, "webtransport stream has no send direction: {id}")
+            }
+            Self::ReliableSizeOutOfRange => write!(
+                f,
+                "webtransport reliable size exceeds the maximum QUIC varint value"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for WtStreamResetError {}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

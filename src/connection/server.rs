@@ -1,6 +1,6 @@
 //! HTTP/3 サーバー接続
 
-use crate::error::Error;
+use crate::error::{Error, WtStreamResetError};
 use crate::event::Event;
 use crate::qpack::Header;
 use crate::settings::Settings;
@@ -247,6 +247,17 @@ impl ServerConnection {
         stream_id: u64,
     ) -> Result<(), Error> {
         self.inner.register_local_wt_stream(session_id, stream_id)
+    }
+
+    /// WebTransport データストリームの送信側リセットで使う Reliable Size を計算する
+    ///
+    /// [`Connection::wt_stream_reset_reliable_size`] と同じ条件で計算する。
+    pub fn wt_stream_reset_reliable_size(
+        &self,
+        stream_id: u64,
+        offset: u64,
+    ) -> Result<u64, WtStreamResetError> {
+        self.inner.wt_stream_reset_reliable_size(stream_id, offset)
     }
 
     /// QUIC transport parameter に基づく WebTransport 前提条件を注入する

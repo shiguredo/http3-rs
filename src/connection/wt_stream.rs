@@ -4,7 +4,7 @@
 //! `Connection` メソッド群。
 //! (draft-ietf-webtrans-http3-15 Section 4.2, 4.3, 4.5, 4.6)
 
-use crate::error::{Error, ErrorCode};
+use crate::error::{Error, ErrorCode, WtStreamResetError};
 use crate::event::{Event, WebTransportEvent};
 use crate::varint::VarInt;
 use crate::webtransport::error::ErrorCode as WtErrorCode;
@@ -586,6 +586,46 @@ impl Connection {
             return (UNI_TYPE.encoded_len() + session_id.encoded_len()) as u64;
         }
         0
+    }
+
+    /// WebTransport データストリームの送信側リセットで使う Reliable Size を計算する
+    ///
+    /// `offset` はアプリケーションが配送を保証する WT ペイロード先頭からのバイト数で、
+    /// 省略時は `0` とする。送信方向に WT ヘッダーがあるストリームでは、その長さを
+    /// 加えた値を返す (draft-ietf-webtrans-http3-17 Section 4.4)。
+    ///
+    /// - ローカル開始 bidi / uni: WT ヘッダー長 + `offset`
+    /// - ピア開始 bidi: `offset` (応答方向に WT ヘッダーはない)
+    /// - ピア開始 uni: ローカルに送信方向がないため
+    ///   [`WtStreamResetError::NoSendDirection`]
+    /// - ローカル開始ストリームが WT として登録されていない:
+    ///   [`WtStreamResetError::StreamNotRegistered`]
+    ///
+    /// 加算結果が QUIC varint の最大値 (`2^62 - 1`) を超える場合は
+    /// [`WtStreamResetError::ReliableSizeOutOfRange`] を返す。Final Size を超えるかどうかは
+    /// 送信済みバイト数を管理する QUIC 層が検証する。
+    pub fn wt_stream_reset_reliable_size(
+        &self,
+        stream_id: u64,
+        offset: u64,
+    ) -> Result<u64, WtStreamResetError> {
+        let kind = crate::stream::StreamKind::from_stream_id(stream_id);
+        let header_len = if self.is_local_initiated_bidi(kind) || self.is_local_initiated_uni(kind)
+        {
+            let header_len = self.wt_stream_header_len(stream_id);
+            if header_len == 0 {
+                return Err(WtStreamResetError::StreamNotRegistered(stream_id));
+            }
+            header_len
+        } else if kind.is_bidirectional() {
+            // ピア開始双方向ストリームの応答方向には WT ヘッダーがない
+            // (draft-ietf-webtrans-http3-17 Section 4.3)。
+            0
+        } else {
+            // ピア開始単方向ストリームはローカルに送信方向がない。
+            return Err(WtStreamResetError::NoSendDirection(stream_id));
+        };
+        crate::webtransport::stream::reliable_size_for_reset(header_len, offset)
     }
 
     /// WebTransport 双方向ストリームのヘッダー (signal value + session_id) を解決
