@@ -15,7 +15,6 @@
 - `examples/wt_server/README.md` は「s2n-quic 1.92 は RESET_STREAM_AT の送出 API も、ピアの `reset_stream_at` transport parameter を取得する API も公開していない」ため draft-02 / 07 クライアントにしか接続できないと明記している
 - `src/connection/wt_session.rs` のサーバー側検証は、ネゴシエートした draft が `reset_stream_at` を要求する場合に CONNECT を `H3_MESSAGE_ERROR` で拒否する
 - sans-I/O 層の transport parameter 伝達 API は `issues/pending/0016-design-transport-parameter-api.md` で別途検討中
-- tobi リポジトリの `examples/wt_server` は `tobi_quic::Connection::peer_supports_reset_stream_at` と `reset_stream_at` を使い、draft-17 まで対応している
 
 ## 設計方針
 
@@ -23,7 +22,7 @@
 - WebTransport データストリームをリセットする際は、Reliable Size を WT ヘッダー長以上に設定する (draft-ietf-webtrans-http3-16 Section 4)
 - 公開されるまでは `false` 固定と README の既知の制限を維持する
 - 上流 API の有無を実行時に判定できる場合は、両方の経路をテストする
-- s2n-quic の example は上流待ちのまま維持する。tobi-quic を使う example は tobi リポジトリ側にあり、この issue の対象外とする
+- s2n-quic の example は上流待ちのまま維持する
 
 ## 完了条件
 
@@ -34,7 +33,7 @@
 
 ## pending の理由
 
-s2n-quic 1.92 が `RESET_STREAM_AT` の送出 API とピア transport parameter の取得 API を公開しておらず、このリポジトリ側だけでは実装できない。上流のリリース待ちであるため pending とする。sans-I/O 層の transport parameter API (`issues/pending/0016-design-transport-parameter-api.md`) の設計とも関係する。tobi-quic には必要な API があるため、tobi を使う構成では同じ制約は生じない。
+s2n-quic 1.92 が `RESET_STREAM_AT` の送出 API とピア transport parameter の取得 API を公開しておらず、このリポジトリ側だけでは実装できない。上流のリリース待ちであるため pending とする。sans-I/O 層の transport parameter API (`issues/pending/0016-design-transport-parameter-api.md`) の設計とも関係する。
 
 ## 解決方法
 
