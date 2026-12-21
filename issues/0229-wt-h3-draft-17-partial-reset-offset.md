@@ -1,7 +1,7 @@
 # アプリケーション指定オフセットを RESET_STREAM_AT の Reliable Size に反映する
 
 - Created: 2026-11-03
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-21
 - Branch: feature/add-wt-draft-17-partial-reset-offset
 - Polished: {YYYY-MM-DD}
 - Category: add
@@ -46,19 +46,31 @@ pending にしたときの前提「下位 QUIC API が利用可能になるま�
 - 追加する公開 API に実際の使用箇所とテストを用意する
 - 新しい canary を公開し、`tobi-webtransport` がそれを使ってオフセット付きリセットを提供する
 
-## 関連ファイル
+## 解決方法
 
-- `src/connection/wt_stream.rs`: `Connection::wt_stream_header_len`、追加する Reliable Size 計算 API
+- `shiguredo_http3` に `Connection::wt_stream_reset_reliable_size` と `webtransport::reliable_size_for_reset` を追加した。送信方向に WT ヘッダーがあるローカル開始 bidi / uni はヘッダー長にオフセットを加え、ピア開始 bidi の応答方向はオフセットのみを返す。ピア開始 uni は `WtStreamResetError::NoSendDirection`、未登録のローカル開始ストリームは `WtStreamResetError::StreamNotRegistered`、加算オーバーフローと QUIC varint の値域超過は `WtStreamResetError::ReliableSizeOutOfRange` を返す。`ClientConnection` / `ServerConnection` にも委譲メソッドを追加した
+- `Connection::terminate_wt_session_with` のローカル開始ストリームの Reliable Size 計算を `Connection::wt_stream_reset_reliable_size` に寄せ、単体テストと PBT を追加した
+- `tobi_webtransport` の `WtSendStream` / `WtBidirectionalStream` に `reset_with_offset` を追加した。`tobi_quic::SendStream::reset_stream_at` を使い、ピア開始 bidi の応答方向でもピアが `reset_stream_at` を広告していれば `RESET_STREAM_AT` を使う。ピアが `reset_stream_at` を広告していない場合はオフセット 0 のみ `RESET_STREAM` にフォールバックし、非ゼロのオフセットは `ResetStreamAtNotSupported` を返す
+- 実接続の E2E テストで、WT ヘッダーと指定プレフィックスを受信してから `RESET_STREAM_AT` を観測し、同じセッションの別ストリームを継続利用できることを確認した
+- `shiguredo_http3` 2026.1.0-canary.18 を公開し、tobi 側は PR #92 で反映した。tobi の `CODEBASE.md` に従い `CHANGES.md` は更新していない
+- `tokio-s2n-quic` / `tokio-ngtcp2` のアダプターは下位 QUIC API の制約により引き続き未対応である。`0224` は pending のまま残す
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt`、`prek` が通る
+
+### 関連ファイル
+
+- `src/connection/wt_stream.rs`: `Connection::wt_stream_header_len`、`Connection::wt_stream_reset_reliable_size`
 - `src/connection/wt_session.rs`: `Connection::terminate_wt_session_with`
 - `src/event.rs`: `WtStreamReset`, `WebTransportEvent::SessionClosed`
-- `src/webtransport/error.rs`: `ApplicationErrorCode`、追加する計算エラー
+- `src/error.rs`: `WtStreamResetError`
+- `src/webtransport/stream.rs`: `reliable_size_for_reset`
+- `src/connection/client.rs` / `src/connection/server.rs`: Reliable Size 計算 API の委譲
 - `crates/tokio-s2n-quic/src/webtransport/session.rs`: `WtBiStream`, `WtSendStream`
 - `crates/tokio-ngtcp2/src/h3.rs`: `QuicConnectionRef::reset_stream`
 - `crates/tokio-ngtcp2/src/webtransport.rs`: `ClientWebTransportSession`
 - `crates/tokio-ngtcp2/Cargo.toml`: 下位 QUIC クレートの固定依存
 - tobi リポジトリ: `tobi-quic/src/connection.rs` (`peer_supports_reset_stream_at` / `reset_stream_at`)、`tobi-quic/src/stream.rs` (`SendStream::reset_stream_at` / `set_reliable_reset_prefix`)、`tobi-webtransport/src/stream.rs` (`WtSendStream::reset`)、`tobi-webtransport/src/driver.rs` (`header_len` / `reset_stream`)
 
-## 一次資料
+### 一次資料
 
 - `refs/webtrans/draft-ietf-webtrans-http3-17.txt` Section 4.3 / 4.4
 - `refs/webtrans/draft-ietf-webtrans-overview-14.txt` Section 4.3
