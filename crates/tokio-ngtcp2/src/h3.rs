@@ -7,6 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_http3::webtransport::DraftVersion;
 use shiguredo_http3::{ClientConnection, Event, Header, ServerConnection, Settings};
 use shiguredo_ngtcp2_tokio::{
@@ -148,19 +149,18 @@ pub(crate) enum H3Connection {
 }
 
 impl H3Connection {
-    /// ストリームデータを流し込む
+    /// ストリームデータを `Bytes` として流し込む
     ///
-    /// エラーの分類 (ストリームエラー / 接続エラー) は呼び出し側で行うため、
-    /// HTTP/3 層のエラーをそのまま返す。
-    fn feed_stream(
+    /// 入力の `Bytes` をコピーせずに sans-I/O 層へ渡す。
+    fn feed_stream_bytes(
         &mut self,
         stream_id: u64,
-        data: &[u8],
+        data: Bytes,
         fin: bool,
     ) -> std::result::Result<(), shiguredo_http3::Error> {
         match self {
-            Self::Client(conn) => conn.feed_stream(stream_id, data, fin),
-            Self::Server(conn) => conn.feed_stream(stream_id, data, fin),
+            Self::Client(conn) => conn.feed_stream_bytes(stream_id, data, fin),
+            Self::Server(conn) => conn.feed_stream_bytes(stream_id, data, fin),
         }
     }
 
@@ -200,7 +200,7 @@ impl H3Connection {
     }
 
     /// ストリームの送信データを取り出す
-    fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    fn take_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         match self {
             Self::Client(conn) => conn.take_stream_data(stream_id),
             Self::Server(conn) => conn.take_stream_data(stream_id),
@@ -208,19 +208,19 @@ impl H3Connection {
     }
 
     /// ボディを送信する
-    fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<()> {
+    fn send_body(&mut self, stream_id: u64, data: Bytes, fin: bool) -> Result<()> {
         match self {
-            Self::Client(conn) => conn.send_body(stream_id, data, fin)?,
-            Self::Server(conn) => conn.send_body(stream_id, data, fin)?,
+            Self::Client(conn) => conn.send_body_bytes(stream_id, data, fin)?,
+            Self::Server(conn) => conn.send_body_bytes(stream_id, data, fin)?,
         }
         Ok(())
     }
 
     /// WebTransport データグラムを送信用にエンコードする
-    fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Vec<u8>> {
+    fn send_datagram(&self, session_id: u64, payload: Bytes) -> Result<Bytes> {
         let encoded = match self {
-            Self::Client(conn) => conn.send_datagram(session_id, payload)?,
-            Self::Server(conn) => conn.send_datagram(session_id, payload)?,
+            Self::Client(conn) => conn.send_datagram_bytes(session_id, payload)?,
+            Self::Server(conn) => conn.send_datagram_bytes(session_id, payload)?,
         };
         Ok(encoded)
     }
@@ -441,7 +441,7 @@ impl H3State {
     }
 
     /// ボディを送信する
-    pub(crate) fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<()> {
+    pub(crate) fn send_body(&mut self, stream_id: u64, data: Bytes, fin: bool) -> Result<()> {
         self.conn.send_body(stream_id, data, fin)
     }
 
@@ -491,7 +491,7 @@ impl H3State {
         &mut self,
         quic: &mut QuicConnectionRef<'_>,
         session_id: u64,
-        payload: &[u8],
+        payload: Bytes,
     ) -> Result<()> {
         if !quic.can_send_datagram() {
             return Err(Error::InvalidState("peer does not support DATAGRAM"));
@@ -515,12 +515,16 @@ impl H3State {
                 data,
                 fin,
             } => {
+                let data_len = data.len() as u64;
                 if self.discarded_streams.contains(&(stream_id as u64)) {
                     // 破棄済みストリームでも接続レベルのフロー制御クレジットは戻す。
-                    quic.extend_max_stream_offset(stream_id, data.len() as u64);
+                    quic.extend_max_stream_offset(stream_id, data_len);
                     return Ok(());
                 }
-                match self.conn.feed_stream(stream_id as u64, &data, fin) {
+                match self
+                    .conn
+                    .feed_stream_bytes(stream_id as u64, Bytes::from(data), fin)
+                {
                     Ok(()) => {}
                     // ストリームエラーは該当ストリームをリセットして接続を維持する
                     Err(shiguredo_http3::Error::StreamError(code)) => {
@@ -535,7 +539,7 @@ impl H3State {
                                 "[tokio-ngtcp2] STOP_SENDING failed for stream {stream_id}: {error}"
                             );
                         }
-                        quic.extend_max_stream_offset(stream_id, data.len() as u64);
+                        quic.extend_max_stream_offset(stream_id, data_len);
                         self.reset_target_stream(stream_id as u64, error_code)?;
                         self.record_error(Error::Http3(
                             shiguredo_http3::Error::StreamErrorWithId {
@@ -547,7 +551,7 @@ impl H3State {
                     }
                     Err(e) => return Err(e.into()),
                 }
-                quic.extend_max_stream_offset(stream_id, data.len() as u64);
+                quic.extend_max_stream_offset(stream_id, data_len);
             }
             ConnectionEvent::StreamReset {
                 stream_id,
@@ -882,7 +886,7 @@ mod tests {
         state.events.push_back(Event::HeadersEnd { stream_id: 4 });
         state.events.push_back(Event::Data {
             stream_id: 4,
-            data: b"body".to_vec(),
+            data: Bytes::from_static(b"body"),
         });
         state.events.push_back(Event::StreamEnd { stream_id: 4 });
 
@@ -912,7 +916,7 @@ mod tests {
         frame.extend_from_slice(&block[..block_len]);
         state
             .conn
-            .feed_stream(4, &frame, false)
+            .feed_stream_bytes(4, Bytes::from(frame), false)
             .expect("レスポンス HEADERS の受信に成功すること");
         let _ = state
             .conn

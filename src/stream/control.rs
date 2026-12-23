@@ -8,6 +8,8 @@ use crate::settings::Settings;
 use crate::varint::VarInt;
 use crate::webtransport::stream::is_wt_stream_frame_type;
 
+use bytes::Bytes;
+
 use super::{RecvBuffer, SendBuffer};
 
 /// 制御ストリーム送信状態
@@ -83,7 +85,7 @@ impl ControlStreamSend {
             frame::encode_frame(&mut buf[1..], &frame).expect("encoded_frame_len validated above");
         debug_assert_eq!(written, frame_len);
 
-        self.send_buf.push(&buf);
+        self.send_buf.push_bytes(Bytes::from(buf));
         self.send_state = ControlSendState::Ready;
     }
 
@@ -106,13 +108,20 @@ impl ControlStreamSend {
             frame::encode_frame(&mut buf, &frame).expect("encoded_frame_len validated above");
         debug_assert_eq!(written, frame_len);
 
-        self.send_buf.push(&buf);
+        self.send_buf.push_bytes(Bytes::from(buf));
         Ok(())
     }
 
-    /// 送信データを取得
+    /// 送信待ちの先頭チャンクを取得
     pub fn get_data(&self) -> &[u8] {
         self.send_buf.peek()
+    }
+
+    /// 送信待ちの先頭チャンクを `Bytes` として取り出す
+    ///
+    /// ペイロードのコピーは発生しない。残りのチャンクは再度呼び出して取り出す。
+    pub fn take_data(&mut self) -> Bytes {
+        self.send_buf.take()
     }
 
     /// 送信データを消費

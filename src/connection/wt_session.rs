@@ -11,6 +11,8 @@ use crate::qpack::Header;
 use crate::webtransport::DraftVersion;
 use crate::webtransport::error::ErrorCode as WtErrorCode;
 
+use bytes::Bytes;
+
 use super::wt_types::{
     AssocOutcome, BufferedStreamEntry, WT_MAX_PENDING_SESSIONS, WtSession, WtSessionState,
 };
@@ -182,12 +184,12 @@ impl Connection {
                 buffered_events.push(if is_bidi {
                     Event::WebTransport(WebTransportEvent::BidiStreamData {
                         stream_id: buffered_stream_id,
-                        data: entry_data,
+                        data: Bytes::from(entry_data),
                     })
                 } else {
                     Event::WebTransport(WebTransportEvent::UniStreamData {
                         stream_id: buffered_stream_id,
-                        data: entry_data,
+                        data: Bytes::from(entry_data),
                     })
                 });
             }

@@ -31,7 +31,7 @@ pub enum ErrorCode {
     FrameError = 0x106,
     /// 過剰な負荷 (0x107)
     ///
-    /// 受信したエラーコードの `from_code` 変換網羅性のため維持する (本実装では生成しない)。
+    /// 受信バッファの上限を超えた場合などに使用する。
     ExcessiveLoad = 0x107,
     /// ID エラー (0x108)
     IdError = 0x108,
@@ -302,7 +302,8 @@ pub enum FrameDecodeError {
     /// 実装上限を超えている
     ///
     /// RFC 9204 Section 7.4: ペイロードを `Vec` へコピーする前、QPACK の復号を
-    /// 始める前に検出する。接続層は `QPACK_DECOMPRESSION_FAILED` として扱う。
+    /// 始める前に検出する。request stream 上では `QPACK_DECOMPRESSION_FAILED`
+    /// のストリームエラーとして扱う。
     EncodedFieldSectionTooLarge,
 }
 

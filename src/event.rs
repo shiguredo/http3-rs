@@ -2,6 +2,8 @@
 //!
 //! Connection から返されるイベントを定義。
 
+use bytes::Bytes;
+
 use crate::varint::VarInt;
 
 /// WebTransport セッション終了時にリセットすべきストリームの情報
@@ -52,7 +54,7 @@ pub enum WebTransportEvent {
         /// QUIC ストリーム ID
         stream_id: u64,
         /// データ
-        data: Vec<u8>,
+        data: Bytes,
     },
     /// 双方向ストリーム終了 (FIN 受信)
     BidiStreamEnd {
@@ -72,7 +74,7 @@ pub enum WebTransportEvent {
         /// QUIC ストリーム ID
         stream_id: u64,
         /// データ
-        data: Vec<u8>,
+        data: Bytes,
     },
     /// 単方向ストリーム終了 (FIN 受信)
     UniStreamEnd {
@@ -183,7 +185,7 @@ pub enum WebTransportEvent {
         /// WebTransport セッション ID
         session_id: u64,
         /// データグラムペイロード
-        payload: Vec<u8>,
+        payload: Bytes,
     },
     /// データストリームのリセット受信またはローカル検出の破棄
     /// (draft-ietf-webtrans-http3-17 Section 4.4)
@@ -330,7 +332,7 @@ pub enum Event {
         /// ストリーム ID
         stream_id: u64,
         /// データ
-        data: Vec<u8>,
+        data: Bytes,
     },
     /// ストリーム終了
     StreamEnd {

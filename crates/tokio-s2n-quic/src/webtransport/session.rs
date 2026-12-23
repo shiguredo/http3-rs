@@ -198,7 +198,7 @@ pub(crate) enum BiStreamHeader {
     /// ヘッダー確定。`pending` はセッション ID の後ろに続くアプリケーションデータ
     Complete {
         /// ヘッダー解析後の残留データ
-        pending: Vec<u8>,
+        pending: Bytes,
     },
     /// Signal Value (0x41) がなく WebTransport 双方向ストリームではない
     NotWebTransport,
@@ -221,7 +221,7 @@ pub(crate) fn classify_bi_stream_header(buf: &[u8], session_id: u64) -> Option<B
         Ok((header, consumed)) => {
             if header.session_id() == session_id {
                 Some(BiStreamHeader::Complete {
-                    pending: buf[consumed..].to_vec(),
+                    pending: Bytes::copy_from_slice(&buf[consumed..]),
                 })
             } else {
                 Some(BiStreamHeader::ForeignSession)
@@ -493,7 +493,7 @@ impl WtSession {
             stream_id,
             recv,
             send,
-            pending: Vec::new(),
+            pending: Bytes::new(),
             send_fc: Arc::clone(&self.send_fc),
         })
     }
@@ -650,7 +650,7 @@ pub struct WtBiStream {
     /// 送信ストリーム
     send: SendStream,
     /// ヘッダー解析後の残留データ
-    pending: Vec<u8>,
+    pending: Bytes,
     /// 送信側フロー制御 (WT_MAX_DATA の検証用)
     send_fc: SharedSendFlowControl,
 }
@@ -661,24 +661,21 @@ impl WtBiStream {
     /// ピアが広告した WT_MAX_DATA の上限に達している場合は
     /// `Error::FlowControlBlocked` を返し、送信しない
     /// (draft-ietf-webtrans-http3-16 Section 5.6.4)。
-    pub async fn send(&mut self, data: &[u8]) -> crate::Result<()> {
+    pub async fn send(&mut self, data: Bytes) -> crate::Result<()> {
         try_send_data(&self.send_fc, data.len() as u64)?;
-        self.send
-            .send(Bytes::copy_from_slice(data))
-            .await
-            .map_err(crate::Error::transport)
+        self.send.send(data).await.map_err(crate::Error::transport)
     }
 
     /// データを受信する
     ///
     /// ヘッダー解析後の残留データがある場合はそれを先に返す
-    pub async fn recv(&mut self) -> crate::Result<Vec<u8>> {
+    pub async fn recv(&mut self) -> crate::Result<Bytes> {
         if !self.pending.is_empty() {
             return Ok(std::mem::take(&mut self.pending));
         }
         let received: Result<Option<Bytes>, _> = self.recv.receive().await;
         match received {
-            Ok(Some(data)) => Ok(data.to_vec()),
+            Ok(Some(data)) => Ok(data),
             Ok(None) => Err(crate::Error::StreamClosed),
             Err(e) => Err(crate::Error::transport(e)),
         }
@@ -711,12 +708,9 @@ impl WtSendStream {
     /// ピアが広告した WT_MAX_DATA の上限に達している場合は
     /// `Error::FlowControlBlocked` を返し、送信しない
     /// (draft-ietf-webtrans-http3-16 Section 5.6.4)。
-    pub async fn send(&mut self, data: &[u8]) -> crate::Result<()> {
+    pub async fn send(&mut self, data: Bytes) -> crate::Result<()> {
         try_send_data(&self.send_fc, data.len() as u64)?;
-        self.send
-            .send(Bytes::copy_from_slice(data))
-            .await
-            .map_err(crate::Error::transport)
+        self.send.send(data).await.map_err(crate::Error::transport)
     }
 
     /// ストリームを終了する
@@ -737,12 +731,12 @@ pub struct WtRecvStream {
     /// 受信ストリーム
     recv: ReceiveStream,
     /// ヘッダー解析後の残留データ
-    pending: Vec<u8>,
+    pending: Bytes,
 }
 
 impl WtRecvStream {
     /// 新しい受信ストリームを作成する
-    pub(crate) fn new(stream_id: u64, recv: ReceiveStream, pending: Vec<u8>) -> Self {
+    pub(crate) fn new(stream_id: u64, recv: ReceiveStream, pending: Bytes) -> Self {
         Self {
             stream_id,
             recv,
@@ -753,13 +747,13 @@ impl WtRecvStream {
     /// データを受信する
     ///
     /// ヘッダー解析後の残留データがある場合はそれを先に返す
-    pub async fn recv(&mut self) -> crate::Result<Vec<u8>> {
+    pub async fn recv(&mut self) -> crate::Result<Bytes> {
         if !self.pending.is_empty() {
             return Ok(std::mem::take(&mut self.pending));
         }
         let received: Result<Option<Bytes>, _> = self.recv.receive().await;
         match received {
-            Ok(Some(data)) => Ok(data.to_vec()),
+            Ok(Some(data)) => Ok(data),
             Ok(None) => Err(crate::Error::StreamClosed),
             Err(e) => Err(crate::Error::transport(e)),
         }
@@ -867,7 +861,7 @@ mod tests {
         assert_eq!(
             classify_bi_stream_header(&buf, 4),
             Some(BiStreamHeader::Complete {
-                pending: b"hello".to_vec()
+                pending: Bytes::from_static(b"hello")
             })
         );
     }

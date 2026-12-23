@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_http3::webtransport::{ConnectRequest, ConnectResponse, DraftVersion, StreamHeader};
 use shiguredo_http3::{Event, Settings, WebTransportEvent};
 use shiguredo_ngtcp2_tokio::ConnectionId;
@@ -203,7 +204,7 @@ impl ClientWebTransportSession {
     /// WebTransport データグラムを送信する
     ///
     /// ピアが DATAGRAM 非対応の場合は `false` を返す。
-    pub async fn send_datagram(&mut self, data: &[u8]) -> Result<bool> {
+    pub async fn send_datagram(&mut self, data: Bytes) -> Result<bool> {
         let Some(session_id) = self.session_id else {
             return Ok(false);
         };

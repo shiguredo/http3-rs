@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
 name = "cc"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -51,6 +57,7 @@ name = "fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "bytes",
  "libfuzzer-sys",
  "shiguredo_http3",
 ]
@@ -118,7 +125,10 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "shiguredo_http3"
-version = "2026.1.0-canary.12"
+version = "2026.1.0-canary.18"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "shlex"

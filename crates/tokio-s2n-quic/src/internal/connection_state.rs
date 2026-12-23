@@ -6,6 +6,8 @@ use shiguredo_http3::{
     ClientConnection, Event, H3InitData, Header, ServerConnection, Settings as H3Settings,
 };
 
+use bytes::Bytes;
+
 use super::UniRecvAction;
 
 /// サーバー側 HTTP/3 接続状態
@@ -50,7 +52,7 @@ impl ServerConnectionState {
     ///
     /// エンコーダーストリーム / デコーダーストリームに蓄積されたデータを
     /// (stream_id, data) のペアで返す。
-    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Bytes)> {
         let mut result = Vec::new();
         for stream_id in [self.encoder_stream_id, self.decoder_stream_id]
             .into_iter()
@@ -74,6 +76,19 @@ impl ServerConnectionState {
         Ok(self.h3_conn.drain_events()?)
     }
 
+    /// ストリームデータを `Bytes` として処理してイベントを返す
+    ///
+    /// 入力の `Bytes` をコピーせずに sans-I/O 層へ渡す。
+    pub(crate) fn process_stream_data_bytes(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> crate::Result<Vec<Event>> {
+        self.h3_conn.feed_stream_bytes(stream_id, data, fin)?;
+        Ok(self.h3_conn.drain_events()?)
+    }
+
     /// ストリームデータをフィードするだけでイベントをドレインしない
     ///
     /// QPACK エンコーダーストリームなど、イベント生成とは独立して処理する
@@ -88,6 +103,20 @@ impl ServerConnectionState {
         Ok(())
     }
 
+    /// ストリームデータを `Bytes` としてフィードするだけでイベントをドレインしない
+    ///
+    /// 入力の `Bytes` をコピーせずに sans-I/O 層へ渡す。イベントは
+    /// `drain_events` で後から取得する。
+    pub(crate) fn feed_stream_bytes_only(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> crate::Result<()> {
+        self.h3_conn.feed_stream_bytes(stream_id, data, fin)?;
+        Ok(())
+    }
+
     /// 内部キューの全イベントをドレインして返す
     pub(crate) fn drain_events(&mut self) -> crate::Result<Vec<Event>> {
         Ok(self.h3_conn.drain_events()?)
@@ -98,15 +127,15 @@ impl ServerConnectionState {
         &mut self,
         stream_id: u64,
         headers: &[Header],
-        body: &[u8],
+        body: Bytes,
     ) -> crate::Result<()> {
         self.h3_conn.send_response(stream_id, headers, false)?;
-        self.h3_conn.send_body(stream_id, body, true)?;
+        self.h3_conn.send_body_bytes(stream_id, body, true)?;
         Ok(())
     }
 
     /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         self.h3_conn.take_stream_data(stream_id)
     }
 
@@ -161,11 +190,11 @@ impl ServerConnectionState {
     ) -> crate::Result<bool> {
         match action {
             UniRecvAction::Data(data) => {
-                self.feed_stream_only(stream_id, &data, false)?;
+                self.feed_stream_bytes_only(stream_id, data, false)?;
                 Ok(true)
             }
             UniRecvAction::Fin => {
-                self.feed_stream_only(stream_id, &[], true)?;
+                self.feed_stream_bytes_only(stream_id, Bytes::new(), true)?;
                 Ok(false)
             }
             UniRecvAction::Reset(error_code) => {
@@ -219,7 +248,7 @@ impl ClientConnectionState {
     ///
     /// エンコーダーストリーム / デコーダーストリームに蓄積されたデータを
     /// (stream_id, data) のペアで返す。
-    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Bytes)> {
         let mut result = Vec::new();
         for stream_id in [self.encoder_stream_id, self.decoder_stream_id]
             .into_iter()
@@ -249,6 +278,19 @@ impl ClientConnectionState {
         Ok(self.h3_conn.drain_events()?)
     }
 
+    /// ストリームデータを `Bytes` として処理してイベントを返す
+    ///
+    /// 入力の `Bytes` をコピーせずに sans-I/O 層へ渡す。
+    pub(crate) fn process_stream_data_bytes(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> crate::Result<Vec<Event>> {
+        self.h3_conn.feed_stream_bytes(stream_id, data, fin)?;
+        Ok(self.h3_conn.drain_events()?)
+    }
+
     /// ストリームデータをフィードするだけでイベントをドレインしない
     ///
     /// QPACK デコーダーストリームなど、イベント生成とは独立して処理する
@@ -263,13 +305,27 @@ impl ClientConnectionState {
         Ok(())
     }
 
+    /// ストリームデータを `Bytes` としてフィードするだけでイベントをドレインしない
+    ///
+    /// 入力の `Bytes` をコピーせずに sans-I/O 層へ渡す。イベントは
+    /// `drain_events` で後から取得する。
+    pub(crate) fn feed_stream_bytes_only(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> crate::Result<()> {
+        self.h3_conn.feed_stream_bytes(stream_id, data, fin)?;
+        Ok(())
+    }
+
     /// 内部キューの全イベントをドレインして返す
     pub(crate) fn drain_events(&mut self) -> crate::Result<Vec<Event>> {
         Ok(self.h3_conn.drain_events()?)
     }
 
     /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         self.h3_conn.take_stream_data(stream_id)
     }
 
@@ -324,11 +380,11 @@ impl ClientConnectionState {
     ) -> crate::Result<bool> {
         match action {
             UniRecvAction::Data(data) => {
-                self.feed_stream_only(stream_id, &data, false)?;
+                self.feed_stream_bytes_only(stream_id, data, false)?;
                 Ok(true)
             }
             UniRecvAction::Fin => {
-                self.feed_stream_only(stream_id, &[], true)?;
+                self.feed_stream_bytes_only(stream_id, Bytes::new(), true)?;
                 Ok(false)
             }
             UniRecvAction::Reset(error_code) => {
@@ -507,18 +563,22 @@ mod tests {
         let response =
             vec![Header::new(b":status", b"200").expect("テスト用のヘッダーに成功すること")];
         state
-            .prepare_response(stream_id, &response, b"hello")
+            .prepare_response(stream_id, &response, Bytes::from_static(b"hello"))
             .expect("テスト用のレスポンス準備に成功すること");
 
-        let (data, fin) = state
-            .get_stream_data(stream_id)
-            .expect("送信データがあること");
-        assert!(!data.is_empty(), "レスポンスデータが生成されること");
-        assert!(!fin, "データ取得時点では FIN ではないこと");
-        let (_, fin) = state
-            .get_stream_data(stream_id)
-            .expect("追加要求で FIN が交付されること");
-        assert!(fin, "追加取得で FIN が交付されること");
+        let mut data_len = 0usize;
+        loop {
+            let (data, fin) = state
+                .get_stream_data(stream_id)
+                .expect("送信データがあること");
+            if fin {
+                assert!(data.is_empty(), "FIN 交付時はデータが空であること");
+                break;
+            }
+            assert!(!data.is_empty(), "レスポンスデータが生成されること");
+            data_len += data.len();
+        }
+        assert!(data_len > 0, "レスポンスデータが生成されること");
     }
 
     /// ストリームデータの feed エラーが透過される

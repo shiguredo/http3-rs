@@ -21,6 +21,15 @@ pub const DEFAULT_QPACK_BLOCKED_STREAMS: u64 = 100;
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE` とは独立している。
 pub const DEFAULT_MAX_RECEIVED_BODY_SIZE: u64 = 16 * 1024 * 1024;
 
+/// デフォルトの受信バッファ上限 (バイト)
+///
+/// `RequestStream` の `recv_buf` に未処理のまま保持できるデータ量の上限。
+/// フレームを処理して消費した後の残留バイト数で判定するため、フレーム境界と
+/// 受信チャンクが一致しない場合でも大きなフレーム 1 件で誤って拒否しない。
+/// 上限を超えた場合は `H3_EXCESSIVE_LOAD` で接続を閉じる
+/// (RFC 9114 Section 8.1)。
+pub const DEFAULT_MAX_RECEIVE_BUFFER_SIZE: usize = 16 * 1024 * 1024;
+
 /// HTTP/3 制限設定
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -50,6 +59,13 @@ pub struct Limits {
     /// Huffman 復号後の出力長の上界を検査する。既定値は
     /// [`DEFAULT_MAX_QPACK_STRING_LENGTH`]。
     pub max_qpack_string_length: usize,
+    /// 受信バッファの上限 (バイト)
+    ///
+    /// リクエストストリームの `recv_buf` に未処理のまま保持するデータ量の
+    /// 上限。フレーム処理後の残留バイト数で判定し、超えた場合は
+    /// `H3_EXCESSIVE_LOAD` で接続を閉じる。既定値は
+    /// [`DEFAULT_MAX_RECEIVE_BUFFER_SIZE`]。
+    pub max_receive_buffer_size: usize,
 }
 
 impl Default for Limits {
@@ -61,6 +77,7 @@ impl Default for Limits {
             max_received_body_size: DEFAULT_MAX_RECEIVED_BODY_SIZE,
             max_qpack_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
             max_qpack_string_length: DEFAULT_MAX_QPACK_STRING_LENGTH,
+            max_receive_buffer_size: DEFAULT_MAX_RECEIVE_BUFFER_SIZE,
         }
     }
 }
@@ -106,6 +123,12 @@ impl Limits {
         self.max_qpack_string_length = size;
         self
     }
+
+    /// 受信バッファの上限を設定
+    pub fn max_receive_buffer_size(mut self, size: usize) -> Self {
+        self.max_receive_buffer_size = size;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +159,10 @@ mod tests {
             limits.max_qpack_string_length,
             DEFAULT_MAX_QPACK_STRING_LENGTH
         );
+        assert_eq!(
+            limits.max_receive_buffer_size,
+            DEFAULT_MAX_RECEIVE_BUFFER_SIZE
+        );
     }
 
     #[test]
@@ -146,7 +173,8 @@ mod tests {
             .qpack_blocked_streams(100)
             .max_received_body_size(1024)
             .max_qpack_encoded_field_section_size(8 * 1024)
-            .max_qpack_string_length(4096);
+            .max_qpack_string_length(4096)
+            .max_receive_buffer_size(32 * 1024);
 
         assert_eq!(limits.max_field_section_size, 32 * 1024);
         assert_eq!(limits.qpack_max_table_capacity, 4096);
@@ -154,5 +182,6 @@ mod tests {
         assert_eq!(limits.max_received_body_size, 1024);
         assert_eq!(limits.max_qpack_encoded_field_section_size, 8 * 1024);
         assert_eq!(limits.max_qpack_string_length, 4096);
+        assert_eq!(limits.max_receive_buffer_size, 32 * 1024);
     }
 }

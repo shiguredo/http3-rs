@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_http3::{Event, Header, Settings};
 use shiguredo_ngtcp2_tokio::{
     Client as QuicClient, ClientConfig, ClientConnection, DatagramConfig,
@@ -128,7 +129,7 @@ impl Client {
     pub fn send_request_with_body(&mut self, headers: &[Header], body: Vec<u8>) -> Result<u64> {
         let stream_id = self.h3.send_request(headers, false)?;
         self.open_bidi_stream_for(stream_id)?;
-        self.h3.send_body(stream_id, &body, true)?;
+        self.h3.send_body(stream_id, Bytes::from(body), true)?;
         Ok(stream_id)
     }
 
@@ -186,7 +187,7 @@ impl Client {
     pub(crate) async fn send_wt_datagram(
         &mut self,
         session_id: u64,
-        payload: &[u8],
+        payload: Bytes,
     ) -> Result<bool> {
         if !self.quic.can_send_datagram() {
             return Ok(false);

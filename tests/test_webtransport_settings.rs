@@ -7,6 +7,7 @@
 //! 接続単位の版選択規則は本ファイルの対象外であり、CONNECT の受理・拒否は
 //! tests/test_webtransport_draft_connect.rs で検証する。
 
+use bytes::Bytes;
 use shiguredo_http3::webtransport::DraftVersion;
 use shiguredo_http3::{ClientConnection, Error, ErrorCode, ServerConnection, Settings, VarInt};
 
@@ -262,7 +263,7 @@ fn parse_settings_entries(control: &[u8]) -> Vec<(u64, u64)> {
 }
 
 /// サーバー設定を構築し、制御ストリームの SETTINGS バイト列を取り出す
-fn server_control_with_drafts(versions: &[DraftVersion]) -> Vec<u8> {
+fn server_control_with_drafts(versions: &[DraftVersion]) -> Bytes {
     let wt = shiguredo_http3::webtransport::Settings::for_draft_versions(
         versions,
         shiguredo_http3::webtransport::connect::ServerSettingsParams::default().max_sessions,

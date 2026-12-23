@@ -62,6 +62,29 @@ pub(crate) fn reset_stream_on_stream_error(
     let _ = send_stream.reset(error);
 }
 
+/// チャンク列を順に送信し、途中失敗時は RESET_STREAM で閉じる
+///
+/// 途中で `send` が失敗したまま `SendStream` を drop すると、s2n-quic は
+/// 暗黙に FIN を送る。すると先頭チャンクだけが届いた状態で正常終了したように
+/// 見え、sans-I/O 層は全チャンクを消費済みで再送できない。失敗時は
+/// `H3_INTERNAL_ERROR` で RESET_STREAM を送り、異常終了をピアへ伝える。
+pub(crate) async fn send_chunks(
+    send_stream: &mut s2n_quic::stream::SendStream,
+    chunks: impl IntoIterator<Item = Bytes>,
+) -> crate::Result<()> {
+    for chunk in chunks {
+        if let Err(err) = send_stream.send(chunk).await {
+            // H3 エラーコードは全て VarInt 値域内のため変換は成功する
+            let reset_error =
+                s2n_quic::application::Error::new(shiguredo_http3::ErrorCode::InternalError.code())
+                    .expect("H3 error code fits in VarInt range");
+            let _ = send_stream.reset(reset_error);
+            return Err(crate::Error::transport(err));
+        }
+    }
+    Ok(())
+}
+
 /// RESET_STREAM に使用するストリームエラーコードを返す
 ///
 /// `StreamErrorWithId` は `stream_id` が一致する場合だけ対象にする。

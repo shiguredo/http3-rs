@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use shiguredo_http3::{
     ClientConnection, Error, ErrorCode, Event, Header, ServerConnection, Settings, VarInt,
     WebTransportEvent, webtransport,
@@ -218,21 +219,23 @@ fn send_body_fin_is_delivered_after_body() {
         .send_body(stream_id, b"hello", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + DATA (fin=false)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(!data.is_empty(), "HEADERS + DATA が取得できること");
-    assert!(!fin, "データと同時に FIN は交付されないこと");
+    // HEADERS と DATA は別チャンクで交付される。全チャンクを消費した後の
+    // 追加呼び出しで (空, fin=true) が交付される。
+    let mut data_len = 0usize;
+    loop {
+        let (data, fin) = client
+            .take_stream_data(stream_id)
+            .expect("ストリームデータの取得に成功すること");
+        if fin {
+            assert!(data.is_empty(), "FIN 交付時はデータが空であること");
+            break;
+        }
+        assert!(!data.is_empty(), "データチャンクが取得できること");
+        data_len += data.len();
+    }
+    assert!(data_len > 0, "HEADERS + DATA が取得できること");
 
-    // 2 回目: (空, fin=true)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(data.is_empty(), "FIN 交付時はデータが空であること");
-    assert!(fin, "データ消費後に FIN が交付されること");
-
-    // 3 回目: None
+    // FIN 交付後は None
     assert!(
         client.take_stream_data(stream_id).is_none(),
         "FIN 交付後は take_stream_data が None を返すこと"
@@ -258,21 +261,23 @@ fn fin_is_delivered_only_after_all_chunks_consumed() {
         .send_body(stream_id, b"!", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + 全 DATA (fin=false)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(!data.is_empty(), "HEADERS + 全 DATA が取得できること");
-    assert!(!fin, "データと同時に FIN は交付されないこと");
+    // HEADERS と 3 つの DATA は別チャンクで交付される。全チャンクを消費した
+    // 後の追加呼び出しで (空, fin=true) が交付される。
+    let mut data_len = 0usize;
+    loop {
+        let (data, fin) = client
+            .take_stream_data(stream_id)
+            .expect("ストリームデータの取得に成功すること");
+        if fin {
+            assert!(data.is_empty(), "FIN 交付時はデータが空であること");
+            break;
+        }
+        assert!(!data.is_empty(), "データチャンクが取得できること");
+        data_len += data.len();
+    }
+    assert!(data_len > 0, "HEADERS + 全 DATA が取得できること");
 
-    // 2 回目: 全データ消費後の追加呼び出しで (空, fin=true)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(data.is_empty(), "FIN 交付時はデータが空であること");
-    assert!(fin, "全データ消費後に FIN が交付されること");
-
-    // 3 回目: None
+    // FIN 交付後は None
     assert!(
         client.take_stream_data(stream_id).is_none(),
         "FIN 交付後は take_stream_data が None を返すこと"
@@ -370,7 +375,7 @@ fn fin_is_delivered_after_partial_consumption() {
         .send_body(stream_id, b"hello world", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + DATA (fin=false)。半分だけ消費する
+    // 1 回目: HEADERS チャンク (fin=false)。半分だけ消費する
     let (data, fin) = client
         .get_stream_data(stream_id)
         .expect("test must succeed");
@@ -378,7 +383,7 @@ fn fin_is_delivered_after_partial_consumption() {
     let half = data.len() / 2;
     client.consume_stream_data(stream_id, half);
 
-    // 2 回目: 残データが返る (fin=false)。全消費する
+    // 2 回目: HEADERS の残りが返る (fin=false)。全消費する
     let (data, fin) = client
         .get_stream_data(stream_id)
         .expect("test must succeed");
@@ -387,16 +392,23 @@ fn fin_is_delivered_after_partial_consumption() {
     let len = data.len();
     client.consume_stream_data(stream_id, len);
 
-    // 3 回目: 全消費後の追加呼び出しで (空, fin=true)
+    // 3 回目: DATA チャンクが返る (fin=false)。全消費する
+    let (data, fin) = client
+        .get_stream_data(stream_id)
+        .expect("ストリームデータの取得に成功すること");
+    assert!(!data.is_empty(), "DATA チャンクが取得できること");
+    assert!(!fin, "データが残っている間は fin=false であること");
+    let len = data.len();
+    client.consume_stream_data(stream_id, len);
+
+    // 4 回目: 全消費後の追加呼び出しで (空, fin=true)
     let (data, fin) = client
         .get_stream_data(stream_id)
         .expect("test must succeed");
     assert!(data.is_empty(), "FIN 交付時はデータが空であること");
     assert!(fin, "全データ消費後に FIN が交付されること");
-    let len = data.len();
-    client.consume_stream_data(stream_id, len);
 
-    // 4 回目: None
+    // 5 回目: None
     assert!(
         client.get_stream_data(stream_id).is_none(),
         "FIN 交付後は get_stream_data が None を返すこと"
@@ -978,7 +990,7 @@ mod webtransport_buffering {
         server: ServerConnection,
         client: ClientConnection,
         /// サーバーへまだ投入していないクライアント SETTINGS
-        client_control: Vec<u8>,
+        client_control: Bytes,
     }
 
     impl WtPair {
@@ -1101,7 +1113,7 @@ mod webtransport_buffering {
         ///
         /// `send_response` の時点でサーバー側のセッションは Established になり、
         /// バッファリングしていたストリーム / データグラムが配送される。
-        fn send_response(&mut self, session_id: u64) -> Vec<u8> {
+        fn send_response(&mut self, session_id: u64) -> Bytes {
             let response = vec![
                 Header::new(b":status", b"200").expect("テスト用のヘッダー作成に成功すること"),
             ];
@@ -1168,7 +1180,7 @@ mod webtransport_buffering {
                 Event::WebTransport(WebTransportEvent::BidiStreamData {
                     stream_id: event_stream_id,
                     data,
-                }) if *event_stream_id == stream_id => Some(data.as_slice()),
+                }) if *event_stream_id == stream_id => Some(data.as_ref()),
                 _ => None,
             })
             .flatten()
@@ -1184,7 +1196,7 @@ mod webtransport_buffering {
                 Event::WebTransport(WebTransportEvent::UniStreamData {
                     stream_id: event_stream_id,
                     data,
-                }) if *event_stream_id == stream_id => Some(data.as_slice()),
+                }) if *event_stream_id == stream_id => Some(data.as_ref()),
                 _ => None,
             })
             .flatten()
@@ -2144,7 +2156,7 @@ mod webtransport_buffering {
             .iter()
             .filter_map(|event| match event {
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. }) => {
-                    Some(payload.clone())
+                    Some(payload.to_vec())
                 }
                 _ => None,
             })
@@ -2171,7 +2183,7 @@ mod webtransport_buffering {
             events.iter().any(|event| matches!(
                 event,
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. })
-                    if payload == b"after"
+                    if payload.as_ref() == b"after"
             )),
             "確立後の新しい datagram が配送されること: {events:?}"
         );
@@ -2285,7 +2297,7 @@ mod webtransport_buffering {
             events.iter().any(|event| matches!(
                 event,
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. })
-                    if payload == b"after-datagram"
+                    if payload.as_ref() == b"after-datagram"
             )),
             "確立後の新しい datagram が配送されること: {events:?}"
         );
@@ -2454,7 +2466,7 @@ mod webtransport_buffering {
             .iter()
             .filter_map(|event| match event {
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. }) => {
-                    Some(payload.clone())
+                    Some(payload.to_vec())
                 }
                 _ => None,
             })
@@ -2480,7 +2492,7 @@ mod webtransport_buffering {
             events.iter().any(|event| matches!(
                 event,
                 Event::WebTransport(WebTransportEvent::Datagram { payload, .. })
-                    if payload == b"after"
+                    if payload.as_ref() == b"after"
             )),
             "確立後の新しい datagram が配送されること: {events:?}"
         );
@@ -2943,5 +2955,55 @@ mod webtransport_buffering {
         assert_no_session_closed(&events);
         assert_bidi_stream_delivery(&events, new_bidi_stream_id, session_id, b"bidi-after");
         assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn send_body_bytes_and_feed_stream_bytes_roundtrip() {
+        // send_body_bytes と feed_stream_bytes で Bytes のまま受け渡し、
+        // ヘッダーとボディ、FIN が届くことを確認する。
+        let (mut client, mut server) = setup_pair();
+        let headers = request_headers();
+
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("リクエストの送信に成功すること");
+        let body = Bytes::from_static(b"bytes body");
+        client
+            .send_body_bytes(stream_id, body.clone(), true)
+            .expect("ボディの送信に成功すること");
+
+        let mut request_data = Vec::new();
+        let mut request_fin = false;
+        while let Some((chunk, fin)) = client.take_stream_data(stream_id) {
+            request_data.extend_from_slice(&chunk);
+            request_fin = fin;
+            if fin {
+                break;
+            }
+        }
+        assert!(request_fin, "FIN が交付されること");
+
+        server
+            .feed_stream_bytes(stream_id, Bytes::from(request_data), true)
+            .expect("feed_stream_bytes に成功すること");
+
+        let mut got_body = Vec::new();
+        loop {
+            match server
+                .poll_event()
+                .expect("サーバーイベントの取得に成功すること")
+            {
+                Some(Event::Data {
+                    data,
+                    stream_id: sid,
+                }) if sid == stream_id => {
+                    got_body.extend_from_slice(&data);
+                }
+                Some(Event::StreamEnd { stream_id: sid }) if sid == stream_id => break,
+                Some(_) => {}
+                None => panic!("StreamEnd イベントが届くこと"),
+            }
+        }
+        assert_eq!(got_body, &body[..], "ボディが一致すること");
     }
 }

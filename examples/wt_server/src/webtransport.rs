@@ -325,15 +325,9 @@ impl WtSessionRequest {
             init_data.control_data.len(),
             init_data.control_data
         );
-        control_send
-            .send(Bytes::from(init_data.control_data))
-            .await?;
-        encoder_send
-            .send(Bytes::from(init_data.encoder_data))
-            .await?;
-        decoder_send
-            .send(Bytes::from(init_data.decoder_data))
-            .await?;
+        control_send.send(init_data.control_data).await?;
+        encoder_send.send(init_data.encoder_data).await?;
+        decoder_send.send(init_data.decoder_data).await?;
         tracing::info!("WebTransport: H3 streams initialized (control, encoder, decoder)");
 
         // QUIC transport parameter レベルの前提条件を注入する

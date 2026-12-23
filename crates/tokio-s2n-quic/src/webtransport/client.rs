@@ -67,19 +67,13 @@ impl WtClient {
 
         // 各ストリームの初期化データを送信
         if !init_data.control_data.is_empty() {
-            control_send
-                .send(Bytes::from(init_data.control_data))
-                .await?;
+            control_send.send(init_data.control_data).await?;
         }
         if !init_data.encoder_data.is_empty() {
-            encoder_send
-                .send(Bytes::from(init_data.encoder_data))
-                .await?;
+            encoder_send.send(init_data.encoder_data).await?;
         }
         if !init_data.decoder_data.is_empty() {
-            decoder_send
-                .send(Bytes::from(init_data.decoder_data))
-                .await?;
+            decoder_send.send(init_data.decoder_data).await?;
         }
 
         // CONNECT リクエスト (双方向ストリーム) を開く
@@ -186,16 +180,17 @@ impl WtClient {
 
             // CONNECT リクエストは fin=false のため、データのみを取得する
             // (fin 交付は発生しない)
-            s.get_stream_data(h3_stream_id)
-                .map(|(data, _fin)| data)
-                .unwrap_or_default()
+            let mut request_data = Vec::new();
+            while let Some((data, _fin)) = s.get_stream_data(h3_stream_id) {
+                if !data.is_empty() {
+                    request_data.push(data);
+                }
+            }
+            request_data
         };
 
         // CONNECT リクエスト送信 (fin=false: セッション中ストリームを開いたままにする)
-        send_stream
-            .send(Bytes::from(request_data))
-            .await
-            .map_err(crate::Error::transport)?;
+        crate::internal::send_chunks(&mut send_stream, request_data).await?;
 
         // CONNECT レスポンスを待つ
         //
@@ -241,15 +236,15 @@ impl WtClient {
             tokio::select! {
                 received = recv_stream.receive() => {
                     let (data, fin) = match received {
-                        Ok(Some(data)) => (data.to_vec(), false),
-                        Ok(None) => (vec![], true),
+                        Ok(Some(data)) => (data, false),
+                        Ok(None) => (Bytes::new(), true),
                         Err(e) => return Err(crate::Error::transport(e)),
                     };
 
                     let events = match state
                         .lock()
                         .expect("mutex should not be poisoned")
-                        .process_stream_data(connect_stream_id, &data, fin)
+                        .process_stream_data_bytes(connect_stream_id, data, fin)
                     {
                         Ok(events) => events,
                         Err(e) => {
@@ -660,7 +655,7 @@ async fn route_uni_stream(
     match header {
         UniStreamHeader::WebTransport { data_offset } => {
             // WT 単方向ストリームとして WtSession に渡す
-            let pending = type_buf[data_offset..].to_vec();
+            let pending = Bytes::from(type_buf[data_offset..].to_vec());
             let wt_recv = WtRecvStream::new(stream_id, recv_stream, pending);
             let _ = uni_tx.send(wt_recv).await;
         }

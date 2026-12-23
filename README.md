@@ -21,13 +21,14 @@ Please read <https://github.com/shiguredo/oss> before use.
 
 ## 概要
 
-Rust で実装された依存 0 かつ Sans I/O な HTTP/3 と WebTransport over HTTP/3 ライブラリです。
+Rust で実装された Sans I/O な HTTP/3 と WebTransport over HTTP/3 ライブラリです。
+バイト列の共有に `bytes` クレートを使用しています。
 
 ## 特徴
 
 - Sans I/O
   - <https://sans-io.readthedocs.io/index.html>
-- 依存ライブラリ 0
+- 依存ライブラリは `bytes` のみ
 - QUIC 非依存
 - RFC 9114 (HTTP/3) および RFC 9204 (QPACK) 準拠
 - WebTransport over HTTP/3 (draft-ietf-webtrans-http3 の draft-02 / 07 / 14 / 15 / 16 / 17) サポート
@@ -61,6 +62,8 @@ let stream_id = conn.send_request(&[
 
 // QUIC から受信したデータを入力してイベントを処理
 // conn.feed_stream(stream_id, &response_data, fin)?;
+// 入力が Bytes の場合は所有権ごと渡す feed_stream_bytes も利用できる
+// conn.feed_stream_bytes(stream_id, response_data, fin)?;
 // while let Some(event) = conn.poll_event()? { ... }
 ```
 
@@ -87,6 +90,8 @@ while let Some(event) = conn.poll_event()? {
                 Header::new(b":status", b"200")?,
             ], false)?;
             conn.send_body(stream_id, b"Hello, HTTP/3!", true)?;
+            // 入力が Bytes の場合はコピーを避ける send_body_bytes を使う
+            // conn.send_body_bytes(stream_id, body_bytes, true)?;
         }
         _ => {}
     }
@@ -297,10 +302,14 @@ draft ごとの差分とバージョンネゴシエーションの詳細は [`do
 - QPACK 最大テーブル容量: 4096 バイト
 - QPACK ブロックストリーム数: 100
 - 受信ボディの累積上限: 16 MiB (超えた場合は `H3_EXCESSIVE_LOAD` で接続を閉じる)
+- 受信バッファの上限: 16 MiB (フレーム処理後に残った未処理データが超えた場合は `H3_EXCESSIVE_LOAD` で接続を閉じる)
+- QPACK の encoded field section 長の上限: 16 MiB (request stream では `QPACK_DECOMPRESSION_FAILED` のストリームエラー)
+- QPACK ブロック中に保持するデータの上限: 16 MiB (超えた場合は `QPACK_DECOMPRESSION_FAILED` の接続エラー)
 
 `Limits` で各制限値を変更できます。受信ボディの上限は
 `ClientConnection::set_max_received_body_size` /
-`ServerConnection::set_max_received_body_size` でも変更できます。
+`ServerConnection::set_max_received_body_size` でも変更できます。受信バッファの
+上限は `set_max_receive_buffer_size` でも変更できます。
 
 ## クレート構成
 
@@ -308,7 +317,7 @@ draft ごとの差分とバージョンネゴシエーションの詳細は [`do
 
 ### shiguredo_http3
 
-Sans I/O な HTTP/3 ライブラリ本体です。依存ライブラリ 0 で RFC 9114 および RFC 9204 に準拠しています。
+Sans I/O な HTTP/3 ライブラリ本体です。バイト列の共有に `bytes` クレートを使用し、RFC 9114 および RFC 9204 に準拠しています。
 
 ### tokio-s2n-quic
 

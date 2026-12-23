@@ -129,15 +129,15 @@ impl RawWtClient {
             .expect("WebTransport 前提条件の設定に成功すること");
 
         control
-            .send(Bytes::from(init.control_data))
+            .send(init.control_data)
             .await
             .expect("制御ストリームの送信に成功すること");
         encoder
-            .send(Bytes::from(init.encoder_data))
+            .send(init.encoder_data)
             .await
             .expect("エンコーダーストリームの送信に成功すること");
         decoder
-            .send(Bytes::from(init.decoder_data))
+            .send(init.decoder_data)
             .await
             .expect("デコーダーストリームの送信に成功すること");
 

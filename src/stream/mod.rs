@@ -5,8 +5,18 @@
 mod control;
 pub mod request;
 
+use std::collections::VecDeque;
+
+use bytes::{Bytes, BytesMut};
+
 pub(crate) use control::{ControlStreamRecv, ControlStreamSend};
 pub use request::RequestStream;
+
+/// 小さなデータをコピーして親の確保から独立させる上限 (バイト)
+///
+/// 入力 `Bytes` から切り出した小さなデータを長く保持すると、元の受信バッファ
+/// 全体が解放されない。この上限以下のデータはコピーして独立させる。
+pub(crate) const SMALL_DATA_COPY_THRESHOLD: usize = 4 * 1024;
 
 /// 単方向ストリームタイプ (RFC 9114 Section 6.2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,9 +164,9 @@ impl StreamState {
 /// 送信バッファ
 #[derive(Debug, Default)]
 pub struct SendBuffer {
-    /// バッファデータ
-    data: Vec<u8>,
-    /// 消費済みオフセット
+    /// 送信待ちのチャンク
+    chunks: VecDeque<Bytes>,
+    /// 先頭チャンクの消費済みオフセット
     consumed: usize,
     /// FIN フラグ
     fin: bool,
@@ -170,9 +180,25 @@ impl SendBuffer {
         Self::default()
     }
 
-    /// データを追加
+    /// 送信データを追加
+    ///
+    /// スライスを `Bytes` にコピーしてチャンクとして積む。所有権付きの
+    /// `Bytes` がある場合は [`Self::push_bytes`] を使う。
     pub fn push(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if data.is_empty() {
+            return;
+        }
+        self.chunks.push_back(Bytes::copy_from_slice(data));
+    }
+
+    /// 所有権付きの `Bytes` を送信データとして追加
+    ///
+    /// ペイロードのコピーは発生しない。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        self.chunks.push_back(data);
     }
 
     /// FIN を設定
@@ -185,17 +211,50 @@ impl SendBuffer {
         self.fin
     }
 
-    /// 送信可能なデータを取得
+    /// 送信可能な先頭チャンクのデータを取得
+    ///
+    /// 送信待ちのチャンクが無い場合は空スライスを返す。
     pub fn peek(&self) -> &[u8] {
-        &self.data[self.consumed..]
+        self.chunks
+            .front()
+            .map_or(&[], |chunk| &chunk[self.consumed..])
     }
 
-    /// データを消費
+    /// 先頭チャンクから指定バイト数を消費
+    ///
+    /// チャンクを使い切った場合は次のチャンクへ進む。
     pub fn consume(&mut self, len: usize) {
-        self.consumed += len;
-        if self.consumed >= self.data.len() / 2 {
-            self.data.drain(..self.consumed);
-            self.consumed = 0;
+        let mut remaining = len;
+        while remaining > 0 {
+            let Some(front) = self.chunks.front() else {
+                break;
+            };
+            let available = front.len().saturating_sub(self.consumed);
+            if remaining < available {
+                self.consumed += remaining;
+                remaining = 0;
+            } else {
+                remaining -= available;
+                self.chunks.pop_front();
+                self.consumed = 0;
+            }
+        }
+        debug_assert_eq!(remaining, 0, "consume length exceeds pending data");
+    }
+
+    /// 送信待ちの先頭チャンクを `Bytes` として取り出す
+    ///
+    /// 消費済みの先頭部分はコピーせずスライスで切り落とす。送信待ちの
+    /// チャンクが複数ある場合、残りのチャンクは次の呼び出しで取り出す。
+    pub fn take(&mut self) -> Bytes {
+        let Some(chunk) = self.chunks.pop_front() else {
+            return Bytes::new();
+        };
+        let consumed = std::mem::replace(&mut self.consumed, 0);
+        if consumed == 0 {
+            chunk
+        } else {
+            chunk.slice(consumed..)
         }
     }
 
@@ -205,23 +264,23 @@ impl SendBuffer {
     /// 状態になった場合に使用する。破棄後は `is_data_consumed` が true になるため、
     /// 両方向クローズ後に `Connection::remove_stream_if_done` で除去される。
     pub fn discard(&mut self) {
-        self.data.clear();
+        self.chunks.clear();
         self.consumed = 0;
         self.fin = false;
         self.fin_sent = false;
     }
 
-    /// 送信待ちデータがあるか (FIN-only も含む)
+    /// 送信待ちのチャンクがあるか (FIN-only も含む)
     pub fn has_pending(&self) -> bool {
-        self.consumed < self.data.len() || (self.fin && !self.fin_sent)
+        !self.chunks.is_empty() || (self.fin && !self.fin_sent)
     }
 
-    /// データが全て消費済みかどうか
+    /// 送信待ちのチャンクが全て消費済みかどうか
     ///
     /// `has_pending` と違い FIN を含まないデータ専用の判定であり、
     /// 「FIN 設定済み && データ全消費済み && 未交付」の FIN 交付条件に使う。
     pub fn is_data_consumed(&self) -> bool {
-        self.consumed >= self.data.len()
+        self.chunks.is_empty()
     }
 
     /// FIN を引き渡し済みとしてマークする
@@ -234,9 +293,35 @@ impl SendBuffer {
         self.fin_sent
     }
 
-    /// すべてのデータが送信済みで FIN も送信済みか
+    /// すべてのチャンクが送信済みで FIN も送信済みか
     pub fn is_complete(&self) -> bool {
-        self.consumed >= self.data.len() && self.fin && self.fin_sent
+        self.chunks.is_empty() && self.fin && self.fin_sent
+    }
+}
+
+/// 受信バッファの内部表現
+#[derive(Debug, Default)]
+enum RecvData {
+    /// データなし
+    #[default]
+    Empty,
+    /// 入力の `Bytes` をそのまま保持する (ゼロコピー)
+    Shared(Bytes),
+    /// 連結が必要なデータを追記可能な `BytesMut` に保持する
+    Accum(BytesMut),
+}
+
+impl RecvData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Shared(bytes) => bytes,
+            Self::Accum(buf) => buf,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
     }
 }
 
@@ -244,9 +329,7 @@ impl SendBuffer {
 #[derive(Debug, Default)]
 pub struct RecvBuffer {
     /// バッファデータ
-    data: Vec<u8>,
-    /// 消費済みオフセット
-    consumed: usize,
+    data: RecvData,
     /// FIN 受信済み
     fin: bool,
 }
@@ -257,9 +340,60 @@ impl RecvBuffer {
         Self::default()
     }
 
-    /// データを追加
+    /// 借用スライスのデータを追加
+    ///
+    /// 入力が `&[u8]` の経路は所有権を受け取れないため、受信バッファが空でも
+    /// ゼロコピーの fast-path は使わず、`BytesMut` へコピーして保持する。
+    /// 未処理データが残っている場合は既存の `BytesMut` へ追記するため、
+    /// チャンク分割されても追記が償却 O(1) になる。
     pub fn push(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if data.is_empty() {
+            return;
+        }
+        match &mut self.data {
+            RecvData::Empty => {
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(data);
+                self.data = RecvData::Accum(buf);
+            }
+            RecvData::Shared(_) => {
+                let RecvData::Shared(existing) = std::mem::replace(&mut self.data, RecvData::Empty)
+                else {
+                    unreachable!()
+                };
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&existing);
+                buf.extend_from_slice(data);
+                self.data = RecvData::Accum(buf);
+            }
+            RecvData::Accum(buf) => buf.extend_from_slice(data),
+        }
+    }
+
+    /// 所有権付きの `Bytes` を追加
+    ///
+    /// バッファが空ならコピーせずに保持する。未処理データが残っている場合だけ
+    /// 連結するが、いったん `BytesMut` に移行した後は追記を繰り返しても
+    /// 既存データをコピーし直さない。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        match &mut self.data {
+            RecvData::Empty => self.data = RecvData::Shared(data),
+            RecvData::Shared(_) => {
+                let RecvData::Shared(existing) = std::mem::replace(&mut self.data, RecvData::Empty)
+                else {
+                    unreachable!()
+                };
+                // 受信バッファの上限は呼び出し側が検査する。
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&existing);
+                buf.extend_from_slice(&data);
+                self.data = RecvData::Accum(buf);
+            }
+            RecvData::Accum(buf) => buf.extend_from_slice(&data),
+        }
     }
 
     /// FIN を受信
@@ -274,26 +408,94 @@ impl RecvBuffer {
 
     /// 読み取り可能なデータを取得
     pub fn peek(&self) -> &[u8] {
-        &self.data[self.consumed..]
+        self.data.as_slice()
+    }
+
+    /// 先頭 `len` バイトを `Bytes` として切り出し、バッファから消費する
+    ///
+    /// フレームデコーダーがペイロードをコピーせずスライスできるよう、
+    /// 入力由来の `Bytes` はスライスで、連結した `BytesMut` は
+    /// `split_to().freeze()` で切り出す。どちらもコピーは発生しない。
+    pub fn take_prefix(&mut self, len: usize) -> Bytes {
+        debug_assert!(
+            len <= self.pending_len(),
+            "take_prefix length exceeds buffered data"
+        );
+        match std::mem::replace(&mut self.data, RecvData::Empty) {
+            RecvData::Empty => Bytes::new(),
+            RecvData::Shared(bytes) => {
+                let taken = bytes.slice(..len);
+                let rest = bytes.slice(len..);
+                if !rest.is_empty() {
+                    self.data = RecvData::Shared(rest);
+                }
+                taken
+            }
+            RecvData::Accum(mut buf) => {
+                let taken = buf.split_to(len).freeze();
+                if !buf.is_empty() {
+                    self.data = RecvData::Accum(buf);
+                }
+                taken
+            }
+        }
+    }
+
+    /// 先頭へ `Bytes` を戻す
+    ///
+    /// フレームのデコードに失敗した場合に、切り出したデータをバッファへ
+    /// 戻すために使用する。通常の受信経路では呼ばれないため、ここでの
+    /// 連結コピーはエラー経路に限られる。
+    pub fn put_front(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        match std::mem::replace(&mut self.data, RecvData::Empty) {
+            RecvData::Empty => self.data = RecvData::Shared(data),
+            RecvData::Shared(rest) => {
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&data);
+                buf.extend_from_slice(&rest);
+                self.data = RecvData::Accum(buf);
+            }
+            RecvData::Accum(rest) => {
+                let mut buf = BytesMut::new();
+                buf.extend_from_slice(&data);
+                buf.extend_from_slice(&rest);
+                self.data = RecvData::Accum(buf);
+            }
+        }
     }
 
     /// 未消費の受信データのバイト数を取得
     pub fn pending_len(&self) -> usize {
-        self.data.len() - self.consumed
+        self.data.len()
     }
 
     /// データを消費
     pub fn consume(&mut self, len: usize) {
-        self.consumed += len;
-        if self.consumed >= self.data.len() / 2 {
-            self.data.drain(..self.consumed);
-            self.consumed = 0;
+        if len == 0 {
+            return;
+        }
+        match std::mem::replace(&mut self.data, RecvData::Empty) {
+            RecvData::Empty => {}
+            RecvData::Shared(bytes) => {
+                if len < bytes.len() {
+                    self.data = RecvData::Shared(bytes.slice(len..));
+                }
+            }
+            RecvData::Accum(mut buf) => {
+                if len < buf.len() {
+                    let _ = buf.split_to(len);
+                    self.data = RecvData::Accum(buf);
+                }
+            }
         }
     }
 
     /// 読み取り可能なデータがあるか
     pub fn has_data(&self) -> bool {
-        self.consumed < self.data.len()
+        !self.data.as_slice().is_empty()
     }
 
     /// すべてのデータを読み取り済みで FIN も受信済みか
@@ -433,5 +635,33 @@ mod tests {
 
         buf.consume(3);
         assert!(buf.is_complete());
+    }
+
+    #[test]
+    fn test_recv_buffer_accumulates_and_takes_prefix() {
+        // チャンクを跨いで追加しても未処理データが失われないこと
+        let mut buf = RecvBuffer::new();
+        buf.push_bytes(Bytes::from_static(b"abc"));
+        buf.push_bytes(Bytes::from_static(b"def"));
+        assert_eq!(buf.peek(), b"abcdef");
+
+        // 先頭 4 バイトを切り出すと残りは "ef" になること
+        let taken = buf.take_prefix(4);
+        assert_eq!(taken.as_ref(), &b"abcd"[..]);
+        assert_eq!(buf.peek(), b"ef");
+
+        // デコード失敗時に戻したデータが先頭に復元されること
+        buf.put_front(taken);
+        assert_eq!(buf.peek(), b"abcdef");
+    }
+
+    #[test]
+    fn test_send_buffer_take_after_partial_consume() {
+        // 部分消費後の take が消費済みオフセットを落とさないこと
+        let mut buf = SendBuffer::new();
+        buf.push_bytes(Bytes::from_static(b"abcdef"));
+        buf.consume(2);
+        assert_eq!(buf.take().as_ref(), &b"cdef"[..]);
+        assert!(buf.take().is_empty());
     }
 }

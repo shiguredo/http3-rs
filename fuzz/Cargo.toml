@@ -86,6 +86,8 @@ test = false
 
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"] }
+# Bytes の所有権付き API を fuzz するために使用する
+bytes = "1.12"
 libfuzzer-sys = "0.4"
 
 [dependencies.shiguredo_http3]
