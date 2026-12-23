@@ -225,7 +225,7 @@ fn send_body_fin_is_delivered_after_body() {
     loop {
         let (data, fin) = client
             .take_stream_data(stream_id)
-            .expect("test must succeed");
+            .expect("ストリームデータの取得に成功すること");
         if fin {
             assert!(data.is_empty(), "FIN 交付時はデータが空であること");
             break;
@@ -267,7 +267,7 @@ fn fin_is_delivered_only_after_all_chunks_consumed() {
     loop {
         let (data, fin) = client
             .take_stream_data(stream_id)
-            .expect("test must succeed");
+            .expect("ストリームデータの取得に成功すること");
         if fin {
             assert!(data.is_empty(), "FIN 交付時はデータが空であること");
             break;
@@ -395,7 +395,7 @@ fn fin_is_delivered_after_partial_consumption() {
     // 3 回目: DATA チャンクが返る (fin=false)。全消費する
     let (data, fin) = client
         .get_stream_data(stream_id)
-        .expect("test must succeed");
+        .expect("ストリームデータの取得に成功すること");
     assert!(!data.is_empty(), "DATA チャンクが取得できること");
     assert!(!fin, "データが残っている間は fin=false であること");
     let len = data.len();
@@ -2955,5 +2955,55 @@ mod webtransport_buffering {
         assert_no_session_closed(&events);
         assert_bidi_stream_delivery(&events, new_bidi_stream_id, session_id, b"bidi-after");
         assert_no_session_closed(&events);
+    }
+
+    #[test]
+    fn send_body_bytes_and_feed_stream_bytes_roundtrip() {
+        // send_body_bytes と feed_stream_bytes で Bytes のまま受け渡し、
+        // ヘッダーとボディ、FIN が届くことを確認する。
+        let (mut client, mut server) = setup_pair();
+        let headers = request_headers();
+
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("リクエストの送信に成功すること");
+        let body = Bytes::from_static(b"bytes body");
+        client
+            .send_body_bytes(stream_id, body.clone(), true)
+            .expect("ボディの送信に成功すること");
+
+        let mut request_data = Vec::new();
+        let mut request_fin = false;
+        while let Some((chunk, fin)) = client.take_stream_data(stream_id) {
+            request_data.extend_from_slice(&chunk);
+            request_fin = fin;
+            if fin {
+                break;
+            }
+        }
+        assert!(request_fin, "FIN が交付されること");
+
+        server
+            .feed_stream_bytes(stream_id, Bytes::from(request_data), true)
+            .expect("feed_stream_bytes に成功すること");
+
+        let mut got_body = Vec::new();
+        loop {
+            match server
+                .poll_event()
+                .expect("サーバーイベントの取得に成功すること")
+            {
+                Some(Event::Data {
+                    data,
+                    stream_id: sid,
+                }) if sid == stream_id => {
+                    got_body.extend_from_slice(&data);
+                }
+                Some(Event::StreamEnd { stream_id: sid }) if sid == stream_id => break,
+                Some(_) => {}
+                None => panic!("StreamEnd イベントが届くこと"),
+            }
+        }
+        assert_eq!(got_body, &body[..], "ボディが一致すること");
     }
 }

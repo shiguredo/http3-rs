@@ -121,6 +121,18 @@ impl Connection {
     ///
     /// セッションが存在しないか Established でない場合はエラーを返す。
     pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Bytes, Error> {
+        self.send_datagram_bytes(session_id, Bytes::copy_from_slice(payload))
+    }
+
+    /// WebTransport データグラムを `Bytes` の所有権ごと受け取ってエンコードする
+    ///
+    /// 指定されたセッションのデータグラムを HTTP Datagram フォーマットにエンコードして返す。
+    /// 呼び出し側は返されたバイト列を QUIC DATAGRAM フレームで送信すること。
+    /// (draft-ietf-webtrans-http3-15 Section 4.5)
+    ///
+    /// [`Self::send_datagram`] と異なり、入力をコピーせずにデータグラムを構築する。
+    /// セッションが存在しないか Established でない場合はエラーを返す。
+    pub fn send_datagram_bytes(&self, session_id: u64, payload: Bytes) -> Result<Bytes, Error> {
         // SETTINGS_H3_DATAGRAM のネゴシエーション確認 (RFC 9297 Section 2.1.1)
         // ローカルとピアの両方が SETTINGS_H3_DATAGRAM=1 を送受信済みでなければならない
         let local_datagram = self.local_settings.h3_datagram == Some(true);
@@ -152,9 +164,8 @@ impl Connection {
         }
 
         // session_id は wt_sessions に登録済み = 既に 4 の倍数として検証済み
-        let datagram =
-            crate::webtransport::Datagram::new(session_id, Bytes::copy_from_slice(payload))
-                .map_err(|_| Error::ConnectionError(ErrorCode::InternalError))?;
+        let datagram = crate::webtransport::Datagram::new(session_id, payload)
+            .map_err(|_| Error::ConnectionError(ErrorCode::InternalError))?;
         let mut buf = Vec::new();
         datagram.encode(&mut buf);
         Ok(Bytes::from(buf))

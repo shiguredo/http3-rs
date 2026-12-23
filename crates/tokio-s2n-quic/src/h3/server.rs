@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use s2n_quic::connection::BidirectionalStreamAcceptor;
 use s2n_quic::stream::SendStream;
 use shiguredo_http3::{Event, Header, WebTransportEvent};
@@ -146,6 +146,10 @@ impl H3ServerConnection {
                     break;
                 }
             }
+            // 送信に失敗した場合は受信側を閉じ、以後の `flush_qpack` の送信を
+            // 失敗させる。受信側を保持したままだと unbounded チャンネルへ
+            // QPACK データが溜まり続ける。
+            drop(qpack_rx);
             // チャンネルが閉じたらストリームを保持したまま待機
             // (接続終了まで閉じない)
             std::future::pending::<()>().await;
@@ -239,12 +243,6 @@ impl H3ServerConnection {
         let stream_id: u64 = stream.id();
         let (mut recv_stream, mut send_stream) = stream.split();
 
-        // Sans I/O にストリームの存在を通知
-        {
-            let mut s = self.state.lock().expect("mutex should not be poisoned");
-            let _ = s.h3_conn.feed_stream(stream_id, &[], false);
-        }
-
         // リクエストデータを受信して Sans I/O に feed する
         //
         // QPACK エンコーダーストリームの更新が uni タスク側で後追いに到着してブロック解除される
@@ -257,7 +255,7 @@ impl H3ServerConnection {
         // 一本化する。`process_stream_data` (feed + drain) を使うと戻り値の `Vec<Event>` を
         // 受信ブランチ内で破棄することになり、ヘッダー・ボディ・StreamEnd が失われる。
         let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut body = Vec::new();
+        let mut body = BytesMut::new();
         let mut headers_complete = false;
         let mut stream_ended = false;
         // ピア送信端が閉じたか (s2n-quic の `ReceiveStream::receive` は `DataRead` 状態で
@@ -334,8 +332,8 @@ impl H3ServerConnection {
             tokio::select! {
                 received = recv_stream.receive(), if !peer_fin => {
                     let (data, fin) = match received {
-                        Ok(Some(data)) => (data.to_vec(), false),
-                        Ok(None) => (vec![], true),
+                        Ok(Some(data)) => (data, false),
+                        Ok(None) => (Bytes::new(), true),
                         Err(e) => {
                             // ピアの RESET_STREAM を sans-I/O 層に通知し、QPACK Stream
                             // Cancellation と blocked 状態の掃除、ストリーム状態の破棄を
@@ -355,7 +353,7 @@ impl H3ServerConnection {
                         .state
                         .lock()
                         .expect("mutex should not be poisoned")
-                        .feed_stream_only(stream_id, &data, fin)
+                        .feed_stream_bytes_only(stream_id, data, fin)
                     {
                         // ストリームレベルのエラーは RESET_STREAM でピアに伝える
                         // (接続は維持する: RFC 9114 Section 8)。
@@ -381,7 +379,7 @@ impl H3ServerConnection {
         Ok(H3Request {
             headers,
             stream_id,
-            body,
+            body: body.freeze(),
             state: Arc::clone(&self.state),
             qpack_tx: self.qpack_tx.clone(),
             send_stream: StdMutex::new(Some(send_stream)),
@@ -410,7 +408,7 @@ pub struct H3Request {
     /// ストリーム ID
     stream_id: u64,
     /// リクエストボディ
-    body: Vec<u8>,
+    body: Bytes,
     /// 接続状態
     state: Arc<StdMutex<ServerConnectionState>>,
     /// QPACK データ送信チャンネル
@@ -447,7 +445,7 @@ impl H3Request {
 
     /// ボディを取得する
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_ref()
     }
 
     /// ストリーム ID を取得する
@@ -469,7 +467,7 @@ impl H3Request {
                 headers.push(Header::new(name.as_slice(), value.as_slice())?);
             }
 
-            s.prepare_response(self.stream_id, &headers, &response.body)?;
+            s.prepare_response(self.stream_id, &headers, response.body)?;
 
             // エンコード済みデータを取得 (FIN 交付までループする)
             // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
@@ -499,12 +497,7 @@ impl H3Request {
             .take()
             .ok_or_else(|| crate::Error::InvalidState("response already sent".to_string()))?;
 
-        for chunk in data {
-            send_stream
-                .send(chunk)
-                .await
-                .map_err(crate::Error::transport)?;
-        }
+        crate::internal::send_chunks(&mut send_stream, data).await?;
 
         // FIN 交付を受領した場合のみ finish() する
         if fin {
@@ -522,7 +515,7 @@ pub struct H3Response {
     /// レスポンスヘッダー
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// レスポンスボディ
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl H3Response {
@@ -531,7 +524,7 @@ impl H3Response {
         Self {
             status,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Bytes::new(),
         }
     }
 
@@ -543,7 +536,7 @@ impl H3Response {
 
     /// ボディを設定する
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
-        self.body = body.into();
+        self.body = Bytes::from(body.into());
         self
     }
 }

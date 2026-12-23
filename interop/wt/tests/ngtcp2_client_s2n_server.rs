@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use serial_test::serial;
 use tokio::time::timeout;
 
@@ -230,7 +231,7 @@ async fn test_server_opens_bidi_stream() {
 
         // アプリケーションデータを送信 (open_bi_stream() が WT ヘッダーを自動送信)
         bi_stream
-            .send(b"Hello from server!")
+            .send(Bytes::from_static(b"Hello from server!"))
             .await
             .expect("test must succeed");
         bi_stream.finish().expect("test must succeed");
@@ -528,7 +529,10 @@ async fn test_bidi_stream_echo() {
         // accept_bi_stream() が WT ヘッダーを自動デコード済みなのでそのまま使う
         eprintln!("[s2n server] received: {} bytes", all_data.len());
 
-        bi_stream.send(&all_data).await.expect("test must succeed");
+        bi_stream
+            .send(Bytes::copy_from_slice(&all_data))
+            .await
+            .expect("test must succeed");
         bi_stream.finish().expect("test must succeed");
         eprintln!("[s2n server] echo sent");
 
@@ -865,7 +869,9 @@ async fn test_datagram() {
         );
 
         let datagram_payload = b"Hello Datagram!";
-        let datagram_result = session.send_datagram(datagram_payload).await;
+        let datagram_result = session
+            .send_datagram(Bytes::from_static(datagram_payload))
+            .await;
 
         match datagram_result {
             Ok(accepted) => {

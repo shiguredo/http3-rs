@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_http3::{Event, Header, Settings};
 use shiguredo_ngtcp2_tokio::{
     AcceptedConnection, ConnectionId, Server as QuicServer, ServerConfig,
@@ -175,7 +176,7 @@ where
             let result = state
                 .h3
                 .send_response(stream_id, &headers, false)
-                .and_then(|()| state.h3.send_body(stream_id, &body, true));
+                .and_then(|()| state.h3.send_body(stream_id, Bytes::from(body), true));
             if let Err(e) = result {
                 // 応答送信時のストリームエラーも接続全体を閉じる根拠にしない
                 if e.is_stream_error() || e.is_closed_stream_error() {

@@ -51,7 +51,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 
-use crate::error::{Error, ErrorCode};
+use crate::error::{Error, ErrorCode, QpackError};
 use crate::event::{Event, WebTransportEvent};
 use crate::limits::Limits;
 use crate::qpack::{
@@ -585,6 +585,24 @@ impl Connection {
         for stream in self.streams.values_mut() {
             stream.set_max_received_body_size(size);
         }
+    }
+
+    /// 受信バッファの上限を設定する
+    ///
+    /// 既に作成済みのリクエストストリームにも即座に反映する。
+    /// 既定値は [`crate::limits::DEFAULT_MAX_RECEIVE_BUFFER_SIZE`]。
+    /// フレーム処理後に受信バッファへ残ったデータが上限を超えた接続は
+    /// `H3_EXCESSIVE_LOAD` で閉じる (RFC 9114 Section 8.1)。
+    pub fn set_max_receive_buffer_size(&mut self, size: usize) {
+        self.limits.max_receive_buffer_size = size;
+        for stream in self.streams.values_mut() {
+            stream.set_max_receive_buffer_size(size);
+        }
+    }
+
+    /// 受信バッファの上限を取得する
+    pub fn max_receive_buffer_size(&self) -> usize {
+        self.limits.max_receive_buffer_size
     }
 
     /// QPACK の encoded field section 長の実装上限を設定する
@@ -1417,6 +1435,12 @@ impl Connection {
                     if let Err(error) = self.process_stream_frames(stream_id) {
                         return Err(self.stream_error_with_id(stream_id, error));
                     }
+                    // ブロック解除後の残留データも受信バッファの上限内であることを
+                    // 確認する。ブロック中は別の上限で検査しているため、解除時に
+                    // ここで改めて検査する。
+                    if let Err(error) = self.check_receive_buffer_limit(stream_id) {
+                        return Err(self.stream_error_with_id(stream_id, error));
+                    }
                 }
                 DecodeOutput::Blocked => {
                     // まだ必要なエントリが揃っていない:
@@ -1787,10 +1811,12 @@ impl Connection {
         let role = self.role;
         let max_received_body_size = self.limits.max_received_body_size;
         let max_qpack_encoded_field_section_size = self.limits.max_qpack_encoded_field_section_size;
+        let max_receive_buffer_size = self.limits.max_receive_buffer_size;
         self.streams.entry(stream_id).or_insert_with(|| {
             let mut stream = RequestStream::new(stream_id, role);
             stream.set_max_received_body_size(max_received_body_size);
             stream.set_max_qpack_encoded_field_section_size(max_qpack_encoded_field_section_size);
+            stream.set_max_receive_buffer_size(max_receive_buffer_size);
             stream
         });
 
@@ -1798,8 +1824,6 @@ impl Connection {
         // 追記前に上限を検査し、上限を超えるメモリを確保しない
         // (RFC 9204 Section 7.4)。
         self.check_qpack_blocked_buffer_limit(stream_id, data_len)?;
-        // 非ブロック時も受信バッファの上限を超えないことを確認する。
-        self.check_receive_buffer_limit(stream_id, data_len)?;
 
         // まずデータを受信 (ストリームの内部バッファに追加)
         if let Some(stream) = self.streams.get_mut(&stream_id) {
@@ -1822,6 +1846,12 @@ impl Connection {
 
         self.process_stream_frames(stream_id)?;
 
+        // フレーム処理後に受信バッファへ残った未処理データが上限を超えて
+        // いないことを確認する。入力チャンク長ではなく残留長で判定するため、
+        // フレームがチャンク境界と一致しない場合でも大きなフレーム 1 件で
+        // 誤って拒否しない (RFC 9114 Section 8.1)。
+        self.check_receive_buffer_limit(stream_id)?;
+
         // このチャンクで新たにブロックした場合、保持しているエンコード済み
         // ヘッダーと受信済みデータの合計も上限内であることを確認する。
         self.check_qpack_blocked_buffer_limit(stream_id, 0)
@@ -1830,9 +1860,10 @@ impl Connection {
     /// QPACK ブロック中の受信バッファ上限を検査する
     ///
     /// ブロック中はフレーム解析を停止するため、受信データはストリームの内部
-    /// バッファに溜まり続ける。上限を超えたら `QPACK_DECOMPRESSION_FAILED` で
-    /// 接続を閉じる (RFC 9204 Section 7.4)。`additional` はこれから追記する
-    /// バイト数であり、追記前に検査することで上限を超える確保を避ける。
+    /// バッファに溜まり続ける。上限を超えたら request stream 上の実装上限
+    /// 超過として `QPACK_DECOMPRESSION_FAILED` のストリームエラーにする
+    /// (RFC 9204 Section 7.4)。`additional` はこれから追記するバイト数であり、
+    /// 追記前に検査することで上限を超える確保を避ける。
     fn check_qpack_blocked_buffer_limit(
         &self,
         stream_id: u64,
@@ -1846,26 +1877,26 @@ impl Connection {
         }
         let buffered = stream.qpack_blocked_buffer_len();
         if buffered.saturating_add(additional) > stream.max_qpack_blocked_bytes() {
-            return Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed));
+            return Err(Error::StreamError(ErrorCode::QpackDecompressionFailed));
         }
         Ok(())
     }
 
-    /// 非ブロック時の受信バッファ上限を検査する
+    /// フレーム処理後の受信バッファ上限を検査する
     ///
-    /// QPACK ブロック中は [`Self::check_qpack_blocked_buffer_limit`] が
-    /// `QPACK_DECOMPRESSION_FAILED` を返すため、ここでは非ブロック時のみ
-    /// 受信バッファの上限を `H3_EXCESSIVE_LOAD` で検査する。上限は
-    /// QPACK ブロック時に使うバッファ上限と同じ値を使う。
-    fn check_receive_buffer_limit(&self, stream_id: u64, additional: usize) -> Result<(), Error> {
+    /// 入力チャンク長ではなく、フレーム処理後に `recv_buf` へ残った未処理
+    /// データの長さで判定する。QPACK ブロック中は
+    /// [`Self::check_qpack_blocked_buffer_limit`] が別上限で検査するため、
+    /// ここでは非ブロック時のみ `H3_EXCESSIVE_LOAD` で検査する
+    /// (RFC 9114 Section 8.1)。
+    fn check_receive_buffer_limit(&self, stream_id: u64) -> Result<(), Error> {
         let Some(stream) = self.streams.get(&stream_id) else {
             return Ok(());
         };
         if stream.is_qpack_blocked() {
             return Ok(());
         }
-        let buffered = stream.qpack_blocked_buffer_len();
-        if buffered.saturating_add(additional) > stream.max_qpack_blocked_bytes() {
+        if stream.receive_buffer_len() > stream.max_receive_buffer_size() {
             return Err(Error::ConnectionError(ErrorCode::ExcessiveLoad));
         }
         Ok(())
@@ -1875,25 +1906,33 @@ impl Connection {
     ///
     /// HEADERS / Trailers フレームのペイロードは、QPACK デコード前にフレーム
     /// デコーダーが `Vec` へコピーする。デコード関数も先頭で同じ上限を検査するが、
-    /// 接続層でも接続エラーとして早期に拒否する (RFC 9204 Section 7.4)。
+    /// 接続層でも早期に拒否する。request stream 上の実装上限超過はストリーム
+    /// エラーであり、接続は閉じない (RFC 9204 Section 7.4)。
     fn check_encoded_field_section_size(&self, encoded: &[u8]) -> Result<(), Error> {
         if encoded.len() > self.qpack_dynamic_decoder.max_encoded_field_section_size() {
-            return Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed));
+            return Err(Error::StreamError(ErrorCode::QpackDecompressionFailed));
         }
         Ok(())
     }
 
-    /// QPACK フィールドセクションをデコードし、失敗を接続エラーに分類する
+    /// QPACK フィールドセクションをデコードし、失敗をエラー種別に分類する
     ///
     /// 不正なフィールドセクション、削除済みエントリや Required Insert Count
-    /// 以上の絶対インデックスの参照、実装上限超過は `QPACK_DECOMPRESSION_FAILED`
-    /// の接続エラーとして扱う (RFC 9204 Section 2.2.3 / 3.1 / 4.5.1.1 / 7.4)。
+    /// 以上の絶対インデックスの参照は `QPACK_DECOMPRESSION_FAILED` の接続
+    /// エラーとして扱う (RFC 9204 Section 2.2.3 / 3.1 / 4.5.1.1)。実装上限
+    /// 超過は request stream 上のエラーなのでストリームエラーにする
+    /// (RFC 9204 Section 7.4)。
     /// `Error::Qpack` のまま返すと `remember_connection_error` に記録されず、
     /// 接続が回復不能な状態になったことを統合層へ伝えられない。
     fn decode_qpack_field_section(&mut self, encoded: &[u8]) -> Result<DecodeOutput, Error> {
         self.qpack_dynamic_decoder
             .decode(encoded)
-            .map_err(|_| Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+            .map_err(|e| match e {
+                QpackError::EncodedFieldSectionTooLarge | QpackError::StringTooLong => {
+                    Error::StreamError(ErrorCode::QpackDecompressionFailed)
+                }
+                _ => Error::ConnectionError(ErrorCode::QpackDecompressionFailed),
+            })
     }
 
     /// ストリームのフレームを処理する
@@ -1935,8 +1974,20 @@ impl Connection {
 
                             // ストリームにブロック状態を設定し、フレーム解析を停止する
                             let ricnt = self.qpack_dynamic_decoder.last_required_insert_count();
+                            // 小さなエンコード済みヘッダーは元の受信バッファから
+                            // 独立させ、ブロック中に大きな親バッファを保持しない。
+                            let blocked_header =
+                                if encoded.len() <= crate::stream::SMALL_DATA_COPY_THRESHOLD {
+                                    Bytes::copy_from_slice(&encoded)
+                                } else {
+                                    encoded
+                                };
                             if let Some(stream) = self.streams.get_mut(&stream_id) {
-                                stream.set_qpack_blocked(true, ricnt, Some((encoded, is_trailer)));
+                                stream.set_qpack_blocked(
+                                    true,
+                                    ricnt,
+                                    Some((blocked_header, is_trailer)),
+                                );
                             }
                             self.blocked_by_ricnt.insert((ricnt, stream_id));
                             // 後続データはストリームの内部バッファに残る
@@ -1959,8 +2010,20 @@ impl Connection {
                                 ));
                             }
                             let ricnt = self.qpack_dynamic_decoder.last_required_insert_count();
+                            // 小さなエンコード済みヘッダーは元の受信バッファから
+                            // 独立させ、ブロック中に大きな親バッファを保持しない。
+                            let blocked_header =
+                                if encoded.len() <= crate::stream::SMALL_DATA_COPY_THRESHOLD {
+                                    Bytes::copy_from_slice(&encoded)
+                                } else {
+                                    encoded
+                                };
                             if let Some(stream) = self.streams.get_mut(&stream_id) {
-                                stream.set_qpack_blocked(true, ricnt, Some((encoded, is_trailer)));
+                                stream.set_qpack_blocked(
+                                    true,
+                                    ricnt,
+                                    Some((blocked_header, is_trailer)),
+                                );
                             }
                             self.blocked_by_ricnt.insert((ricnt, stream_id));
                             break;
@@ -2205,6 +2268,10 @@ impl Connection {
 
     /// ストリームの送信データを取得
     ///
+    /// 送信バッファが複数のチャンクに分かれている場合、1 回の呼び出しでは先頭の
+    /// チャンクだけを返す。返したデータを消費するには
+    /// [`Self::consume_stream_data`] を呼び、残りのチャンクは再度呼び出して
+    /// 取り出す。チャンクを消費しないと次のチャンクは取得できない。
     /// リクエストストリームでは FIN を設定済みでもデータが全て消費されるまでは
     /// `fin=false` を返し、データ消費後の追加呼び出しで `(空, fin=true)` を返す。
     /// FIN は送信方向クローズ (RFC 9114 Section 4.1) の実現手段として
@@ -2227,6 +2294,10 @@ impl Connection {
             if self.wt_sessions.contains_key(&stream_id) {
                 self.terminate_wt_session(stream_id);
             }
+            // FIN 交付で両方向クローズ + 送信完了になったストリームを除去する。
+            // take_stream_data と同じく、除去しないと `streams` にエントリが
+            // 残り recv_body などを保持し続ける。
+            self.remove_stream_if_done(stream_id);
             // fin=true はデータ全消費後にのみ交付されるためデータは必ず空
             return Some((&[], true));
         }
@@ -2500,6 +2571,7 @@ impl Connection {
         stream.set_max_qpack_encoded_field_section_size(
             self.limits.max_qpack_encoded_field_section_size,
         );
+        stream.set_max_receive_buffer_size(self.limits.max_receive_buffer_size);
         // WebTransport CONNECT の場合は WT CONNECT フラグを設定する
         // (DATA を recv_body に累積しない。Capsule データは handle_wt_data_frame が処理する)
         let is_wt_connect = is_webtransport_connect(headers);
@@ -7551,6 +7623,17 @@ mod tests {
     }
 
     #[test]
+    fn test_wt_send_datagram_bytes_uses_owned_payload() {
+        // Bytes の所有権ごと受け取る経路でも send_datagram と同じ形式になること
+        let conn = make_server_with_established_wt_session(0);
+        let encoded = conn
+            .send_datagram_bytes(0, Bytes::from_static(b"hello"))
+            .expect("データグラムのエンコードに成功すること");
+        // session_id 0 の Quarter Stream ID は 0 (1 バイト)、その後にペイロードが続く
+        assert_eq!(encoded.as_ref(), &b"\x00hello"[..]);
+    }
+
+    #[test]
     fn test_wt_drain_session_then_close_session_transitions_to_closed() {
         // Draining 状態のセッションが WT_CLOSE_SESSION を受けると Closed に遷移する
         let mut conn = make_server_with_established_wt_session(0);
@@ -10015,16 +10098,13 @@ mod tests {
             1024
         );
 
-        // 上限を超える 1 バイトは接続エラーで拒否される
+        // 上限を超える 1 バイトはストリームエラーで拒否される
         let err = conn
             .feed_stream(0, &[0u8; 1], false)
             .expect_err("上限超過の受信は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
 
         // エラー後は追加データを受理せず、バッファ長も変わらない。
@@ -10033,7 +10113,7 @@ mod tests {
         for _ in 0..64 {
             assert!(
                 conn.feed_stream(0, &oversized_chunk, false).is_err(),
-                "接続エラー後の受信は拒否されること"
+                "ストリームエラー後の受信は拒否されること"
             );
         }
         assert_eq!(
@@ -10047,10 +10127,10 @@ mod tests {
     }
 
     /// HEADERS フレームのペイロード長がデコーダーの上限を超える場合、
-    /// QPACK デコード前に `QPACK_DECOMPRESSION_FAILED` の接続エラーとして
-    /// 拒否されること。
+    /// QPACK デコード前に `QPACK_DECOMPRESSION_FAILED` のストリームエラーとして
+    /// 拒否されること (RFC 9204 Section 7.4)。
     #[test]
-    fn test_qpack_encoded_field_section_size_limit_is_connection_error() {
+    fn test_qpack_encoded_field_section_size_limit_is_stream_error() {
         let mut conn = Connection::server(Settings::default());
         // テスト用に小さい上限へ変更する (既定値は 16 MiB)。
         conn.set_max_qpack_encoded_field_section_size(4);
@@ -10067,23 +10147,18 @@ mod tests {
             .feed_stream(0, &[0x01, 0x05, 0x00, 0x00, 0xd1, 0x00, 0x00], false)
             .expect_err("上限超過の HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
 
-        // 接続エラー状態になるため、後続の DATA は受理されない。
+        // ストリームエラーは接続を閉じないため、同じストリームへの後続 DATA も
+        // 同じストリームエラーで拒否される (接続エラーとしてラッチされない)。
         let err = conn
             .feed_stream(0, &[0x00, 0x01, b'x'], false)
-            .expect_err("接続エラー後の DATA は拒否されること");
+            .expect_err("ストリームエラー後の DATA は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "接続エラー後の受信は同じ接続エラーで拒否されること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "後続の受信も同じストリームエラーで拒否されること: {err:?}"
         );
     }
 
@@ -10139,11 +10214,8 @@ mod tests {
             .feed_stream(0, &frame, false)
             .expect_err("上限を 1 バイト超える HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
 
         // 既に作成済みのストリームにも上限の変更が反映されること
@@ -10155,18 +10227,16 @@ mod tests {
             .feed_stream(4, &frame[2..], false)
             .expect_err("作成後に上限を下げたストリームの HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
             "既存ストリームにも上限が反映されること: {err:?}"
         );
     }
 
-    /// QPACK の文字列長の上限を超えるフィールドは
-    /// `QPACK_DECOMPRESSION_FAILED` で拒否されること。
+    /// QPACK の文字列長の上限を超えるフィールドは request stream 上の実装上限
+    /// 超過なので `QPACK_DECOMPRESSION_FAILED` のストリームエラーで拒否されること
+    /// (RFC 9204 Section 7.4)。
     #[test]
-    fn test_qpack_string_length_limit_is_connection_error() {
+    fn test_qpack_string_length_limit_is_stream_error() {
         let mut conn = Connection::server(Settings::default());
         conn.set_max_qpack_string_length(8);
         assert_eq!(
@@ -10192,11 +10262,8 @@ mod tests {
             .feed_stream(0, &frame, false)
             .expect_err("文字列長の上限を超える HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "文字列長の上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "文字列長の上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
     }
 
@@ -10239,6 +10306,50 @@ mod tests {
             conn.encoder_stream_recv.buffer().len(),
             2,
             "エラー後もエンコーダーストリームの受信バッファ長が増えないこと"
+        );
+    }
+
+    /// 受信バッファの上限は入力チャンク長ではなく、フレーム処理後に残った
+    /// 未処理データの長さで判定すること。
+    #[test]
+    fn test_receive_buffer_limit_uses_pending_data_after_processing() {
+        // 検証を通る最小のリクエストヘッダーを QPACK でエンコードする
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        let mut encoded = vec![0u8; 256];
+        let encoded_len = encoder
+            .encode(&mut encoded, &headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        encoded.truncate(encoded_len);
+        let mut frame = vec![
+            0x01,
+            u8::try_from(encoded_len).expect("テスト用フィールドセクション長は u8 に収まること"),
+        ];
+        frame.extend_from_slice(&encoded);
+
+        // フレーム全体より小さい受信バッファ上限でも、1 チャンクで届いた
+        // 完全な HEADERS は処理されて消費されるため受理されること。
+        let mut conn = Connection::server(Settings::default());
+        conn.set_max_receive_buffer_size(8);
+        conn.feed_stream(0, &frame, false)
+            .expect("完全な HEADERS は受理されること");
+
+        // 未完の DATA フレームが上限を超えて残る場合は H3_EXCESSIVE_LOAD になること。
+        // DATA ヘッダー (型 0x00、長さ 100) + 10 バイト = 12 バイトが未処理で残る。
+        let mut incomplete = vec![0x00, 0x64];
+        incomplete.extend_from_slice(&[b'x'; 10]);
+        let err = conn
+            .feed_stream(0, &incomplete, false)
+            .expect_err("上限を超える未処理データは拒否されること");
+        assert!(
+            matches!(err, Error::ConnectionError(ErrorCode::ExcessiveLoad)),
+            "未処理データが上限を超える場合は H3_EXCESSIVE_LOAD であること: {err:?}"
         );
     }
 }

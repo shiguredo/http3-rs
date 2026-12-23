@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use serial_test::serial;
 use tokio::time::timeout;
 
@@ -287,7 +288,9 @@ async fn test_client_opens_bidi_stream() {
         );
 
         // アプリケーションデータを送信 (open_bi_stream() が WT ヘッダーを自動送信)
-        bi_stream.send(b"Hello WebTransport!").await?;
+        bi_stream
+            .send(Bytes::from_static(b"Hello WebTransport!"))
+            .await?;
         bi_stream.finish()?;
 
         // サーバーがデータを受信するまでセッションを保持する
@@ -533,7 +536,7 @@ async fn test_bidi_stream_echo() {
         let mut bi_stream = session.open_bi_stream().await?;
 
         // アプリデータを送信 (open_bi_stream() が WT ヘッダーを自動送信)
-        bi_stream.send(send_payload).await?;
+        bi_stream.send(Bytes::from_static(send_payload)).await?;
         bi_stream.finish()?;
 
         // エコーを受信 (ngtcp2 サーバーは WT ヘッダーなしで返信)
@@ -645,7 +648,7 @@ async fn test_multiple_bidi_streams() {
             let mut bi_stream = session.open_bi_stream().await?;
 
             // open_bi_stream() が WT ヘッダーを自動送信
-            bi_stream.send(payload).await?;
+            bi_stream.send(Bytes::copy_from_slice(payload)).await?;
             bi_stream.finish()?;
         }
 
@@ -754,7 +757,7 @@ async fn test_large_data() {
         );
 
         // open_bi_stream() が WT ヘッダーを自動送信
-        bi_stream.send(&large_data_for_client).await?;
+        bi_stream.send(Bytes::from(large_data_for_client)).await?;
         bi_stream.finish()?;
         eprintln!("[s2n client] {} bytes sent", DATA_SIZE);
 

@@ -4,8 +4,8 @@
 
 use crate::connection::Role;
 use crate::error::{Error, ErrorCode};
-use crate::frame::{self, DataPayload, Frame, FrameType, HeadersPayload};
-use crate::limits::DEFAULT_MAX_RECEIVED_BODY_SIZE;
+use crate::frame::{self, Frame, FrameType};
+use crate::limits::{DEFAULT_MAX_RECEIVE_BUFFER_SIZE, DEFAULT_MAX_RECEIVED_BODY_SIZE};
 use crate::qpack::Header;
 use crate::qpack::{
     DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
@@ -13,16 +13,9 @@ use crate::qpack::{
 use crate::varint::VarInt;
 use crate::webtransport::stream::is_wt_stream_frame_type;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
-use super::{RecvBuffer, SendBuffer, StreamKind, StreamState};
-
-/// 小さな DATA ペイロードをコピーして独立させる上限 (バイト)
-///
-/// 受信バッファの入力 `Bytes` から切り出した小さなペイロードを長く保持すると、
-/// 元の受信バッファ全体が解放されない。この上限以下の DATA はコピーして
-/// 独立させる。
-const SMALL_DATA_COPY_THRESHOLD: usize = 4 * 1024;
+use super::{RecvBuffer, SMALL_DATA_COPY_THRESHOLD, SendBuffer, StreamKind, StreamState};
 
 /// リクエストストリーム送信状態
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,10 +107,16 @@ pub struct RequestStream {
     /// HEADERS / Trailers の QPACK ペイロード長の上限 (バイト)
     ///
     /// フレームデコーダーがペイロードを `Vec` へコピーする前に検査する。
-    /// 上限を超えた場合は `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
-    /// (RFC 9204 Section 7.4)。既定値は
+    /// request stream 上で上限を超えた場合は `QPACK_DECOMPRESSION_FAILED` の
+    /// ストリームエラーになる (RFC 9204 Section 7.4)。既定値は
     /// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
     max_qpack_encoded_field_section_size: usize,
+    /// 受信バッファの上限 (バイト)
+    ///
+    /// フレーム処理後に `recv_buf` へ残った未処理データがこの上限を超えた
+    /// 場合、`H3_EXCESSIVE_LOAD` で接続を閉じる (RFC 9114 Section 8.1)。
+    /// 既定値は [`DEFAULT_MAX_RECEIVE_BUFFER_SIZE`]。
+    max_receive_buffer_size: usize,
     /// WebTransport CONNECT ストリームかどうか
     ///
     /// WT CONNECT ストリームの DATA は Capsule データであり、`recv_body` に
@@ -161,6 +160,7 @@ impl RequestStream {
             qpack_blocked_header: None,
             max_qpack_blocked_bytes: DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
             max_qpack_encoded_field_section_size: DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE,
+            max_receive_buffer_size: DEFAULT_MAX_RECEIVE_BUFFER_SIZE,
             is_wt_connect: false,
             role,
             first_frame_processed: false,
@@ -260,18 +260,28 @@ impl RequestStream {
             return Err(Error::StreamError(ErrorCode::MessageError));
         }
 
-        // HEADERS フレーム
-        let frame = Frame::Headers(HeadersPayload::new(Bytes::copy_from_slice(encoded)));
-        // HEADERS は内部で構築するペイロード長 (QPACK エンコード結果) しか扱わず、
-        // 必ず VarInt 範囲内に収まる。将来型レベルに昇格予定。
-        let frame_len =
-            frame::encoded_frame_len(&frame).expect("HEADERS frame length fits in VarInt");
-        let mut frame_buf = vec![0u8; frame_len];
-        let written =
-            frame::encode_frame(&mut frame_buf, &frame).expect("encoded_frame_len validated above");
-        debug_assert_eq!(written, frame_len);
-
-        self.send_buf.push_bytes(Bytes::from(frame_buf));
+        // HEADERS フレームはフレームヘッダーとエンコード済みフィールドセクションを
+        // 分けて積む。`encode_frame` で全体をもう一度コピーするのを避けるため、
+        // 小さなペイロードは 1 チャンクにまとめ、大きなペイロードは別チャンクにする。
+        let payload_len = VarInt::new(encoded.len() as u64)
+            .map_err(|_| Error::StreamError(ErrorCode::InternalError))?;
+        let mut header_buf = [0u8; 9];
+        let header_len = frame::encode_frame_header(
+            &mut header_buf,
+            VarInt::from_static(FrameType::Headers as u64),
+            payload_len,
+        )
+        .expect("HEADERS frame header fits in 9 bytes");
+        if encoded.len() <= SMALL_DATA_COPY_THRESHOLD {
+            let mut buf = BytesMut::with_capacity(header_len + encoded.len());
+            buf.extend_from_slice(&header_buf[..header_len]);
+            buf.extend_from_slice(encoded);
+            self.send_buf.push_bytes(buf.freeze());
+        } else {
+            self.send_buf
+                .push_bytes(Bytes::copy_from_slice(&header_buf[..header_len]));
+            self.send_buf.push_bytes(Bytes::copy_from_slice(encoded));
+        }
 
         // 状態遷移
         match self.send_state {
@@ -330,16 +340,28 @@ impl RequestStream {
         self.check_send_body_state()?;
 
         if !data.is_empty() {
-            // DATA フレーム
-            let frame = Frame::Data(DataPayload::new(Bytes::copy_from_slice(data)));
-            let frame_len = frame::encoded_frame_len(&frame)
-                .ok_or(Error::StreamError(ErrorCode::InternalError))?;
-            let mut frame_buf = vec![0u8; frame_len];
-            let written = frame::encode_frame(&mut frame_buf, &frame)
-                .expect("encoded_frame_len validated above");
-            debug_assert_eq!(written, frame_len);
-
-            self.send_buf.push_bytes(Bytes::from(frame_buf));
+            // DATA フレームはフレームヘッダーとペイロードを分けて積み、
+            // `encode_frame` による全体の再コピーを避ける。小さなペイロードは
+            // 1 チャンクにまとめる。
+            let payload_len = VarInt::new(data.len() as u64)
+                .map_err(|_| Error::StreamError(ErrorCode::InternalError))?;
+            let mut header_buf = [0u8; 9];
+            let header_len = frame::encode_frame_header(
+                &mut header_buf,
+                VarInt::from_static(FrameType::Data as u64),
+                payload_len,
+            )
+            .expect("DATA frame header fits in 9 bytes");
+            if data.len() <= SMALL_DATA_COPY_THRESHOLD {
+                let mut buf = BytesMut::with_capacity(header_len + data.len());
+                buf.extend_from_slice(&header_buf[..header_len]);
+                buf.extend_from_slice(data);
+                self.send_buf.push_bytes(buf.freeze());
+            } else {
+                self.send_buf
+                    .push_bytes(Bytes::copy_from_slice(&header_buf[..header_len]));
+                self.send_buf.push_bytes(Bytes::copy_from_slice(data));
+            }
             self.send_state = RequestSendState::SendingBody;
         }
 
@@ -350,8 +372,11 @@ impl RequestStream {
     /// `Bytes` を所有権ごと受け取ってボディを送信
     ///
     /// 大きなペイロードでは DATA フレームのヘッダーだけを小さくエンコードし、
-    /// ペイロードの `Bytes` はコピーせず送信バッファへ積む。スライスを受け取る
-    /// [`Self::send_body`] は互換用であり、ペイロードをコピーする。
+    /// ペイロードの `Bytes` はコピーせず送信バッファへ積む。この場合、渡した
+    /// `Bytes` が大きなバッファのスライスであれば送信完了まで親の確保を保持
+    /// するため、小さなスライスを送る場合は [`Self::send_body`] でコピーする。
+    /// スライスを受け取る [`Self::send_body`] は互換用であり、ペイロードを
+    /// コピーする。
     pub fn send_body_bytes(&mut self, data: Bytes, fin: bool) -> Result<(), Error> {
         self.check_send_body_state()?;
 
@@ -365,9 +390,19 @@ impl RequestStream {
                 payload_len,
             )
             .expect("DATA frame header fits in 9 bytes");
-            self.send_buf
-                .push_bytes(Bytes::copy_from_slice(&header_buf[..header_len]));
-            self.send_buf.push_bytes(data);
+            if data.len() <= SMALL_DATA_COPY_THRESHOLD {
+                // 小さなペイロードはヘッダーと結合して 1 チャンクにする。
+                // 元の `Bytes` が大きなバッファを共有していても、ここでコピーして
+                // 親の確保を解放できるようにする。
+                let mut buf = BytesMut::with_capacity(header_len + data.len());
+                buf.extend_from_slice(&header_buf[..header_len]);
+                buf.extend_from_slice(&data);
+                self.send_buf.push_bytes(buf.freeze());
+            } else {
+                self.send_buf
+                    .push_bytes(Bytes::copy_from_slice(&header_buf[..header_len]));
+                self.send_buf.push_bytes(data);
+            }
             self.send_state = RequestSendState::SendingBody;
         }
 
@@ -485,26 +520,40 @@ impl RequestStream {
             // HEADERS / Trailers のペイロードは QPACK の encoded field section
             // であり、`Vec` へコピーする前に実装上限を検査する
             // (RFC 9204 Section 7.4)。
-            let (frame, consumed) = frame::decode_frame_bytes(
-                self.recv_buf.peek_bytes(),
-                self.max_qpack_encoded_field_section_size,
-            )
-            .map_err(|e| match e {
-                // サーバープッシュ関連フレームは接続エラー
-                // PUSH_PROMISE は本来 request stream で受信可能だが、
-                // サーバープッシュ非対応のため H3_FRAME_UNEXPECTED で拒否する
-                // (詳細は frame/decoder.rs のコメントを参照)
-                crate::error::FrameDecodeError::ServerPushNotSupported(_) => {
-                    Error::ConnectionError(ErrorCode::FrameUnexpected)
+            // フレーム全体を切り出してからデコードする。切り出した `Bytes` は
+            // 入力由来ならスライス、連結済みなら `split_to().freeze()` なので
+            // コピーは発生せず、ペイロードもそこからスライスされる。
+            let frame_bytes = self.recv_buf.take_prefix(total_len);
+            let decoded =
+                frame::decode_frame_bytes(&frame_bytes, self.max_qpack_encoded_field_section_size);
+            let (frame, consumed) = match decoded {
+                Ok(value) => value,
+                Err(error) => {
+                    // デコード失敗時は切り出したフレームをバッファへ戻し、
+                    // 同じストリームへ再受信しても同じエラーを返せるようにする。
+                    self.recv_buf.put_front(frame_bytes);
+                    return Err(match error {
+                        // サーバープッシュ関連フレームは接続エラー
+                        // PUSH_PROMISE は本来 request stream で受信可能だが、
+                        // サーバープッシュ非対応のため H3_FRAME_UNEXPECTED で拒否する
+                        // (詳細は frame/decoder.rs のコメントを参照)
+                        crate::error::FrameDecodeError::ServerPushNotSupported(_) => {
+                            Error::ConnectionError(ErrorCode::FrameUnexpected)
+                        }
+                        // request stream での QPACK の実装上限超過はストリームエラー
+                        // (RFC 9204 Section 7.4)。リクエストストリームは接続を閉じず、
+                        // 該当ストリームだけを QPACK_DECOMPRESSION_FAILED で閉じる。
+                        crate::error::FrameDecodeError::EncodedFieldSectionTooLarge => {
+                            Error::StreamError(ErrorCode::QpackDecompressionFailed)
+                        }
+                        other => Error::FrameDecode(other),
+                    });
                 }
-                // QPACK の実装上限超過は復号失敗として接続を閉じる
-                // (RFC 9204 Section 7.4)。
-                crate::error::FrameDecodeError::EncodedFieldSectionTooLarge => {
-                    Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-                }
-                other => Error::FrameDecode(other),
-            })?;
-            self.recv_buf.consume(consumed);
+            };
+            debug_assert_eq!(
+                consumed, total_len,
+                "decoded frame length must match the header total length"
+            );
 
             // 最初のフレーム消費時に先頭フレーム処理済みフラグを立てる
             // (詳細は `first_frame_processed` フィールド定義を参照)
@@ -739,6 +788,13 @@ impl RequestStream {
         blocked_header_len.saturating_add(self.recv_buf.pending_len())
     }
 
+    /// フレーム処理待ちの受信データのバイト数を取得する
+    ///
+    /// QPACK ブロック中のヘッダーは含まない。受信バッファ上限の判定に使用する。
+    pub fn receive_buffer_len(&self) -> usize {
+        self.recv_buf.pending_len()
+    }
+
     /// QPACK ブロック中に保持する受信データの上限 (バイト) を取得する
     pub fn max_qpack_blocked_bytes(&self) -> usize {
         self.max_qpack_blocked_bytes
@@ -752,12 +808,26 @@ impl RequestStream {
         self.max_qpack_blocked_bytes = size;
     }
 
+    /// 受信バッファの上限 (バイト) を取得する
+    pub fn max_receive_buffer_size(&self) -> usize {
+        self.max_receive_buffer_size
+    }
+
+    /// 受信バッファの上限 (バイト) を設定する
+    ///
+    /// 既定値は [`DEFAULT_MAX_RECEIVE_BUFFER_SIZE`]。`Connection` はこの上限を
+    /// 超えたストリームを `H3_EXCESSIVE_LOAD` の接続エラーにする
+    /// (RFC 9114 Section 8.1)。
+    pub fn set_max_receive_buffer_size(&mut self, size: usize) {
+        self.max_receive_buffer_size = size;
+    }
+
     /// HEADERS / Trailers の QPACK ペイロード長の上限 (バイト) を設定する
     ///
     /// 既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。`Connection` が
     /// 自身の `Limits` から設定する。上限を超えるフレームはペイロードを
-    /// `Vec` へコピーする前に `QPACK_DECOMPRESSION_FAILED` で拒否する
-    /// (RFC 9204 Section 7.4)。
+    /// `Vec` へコピーする前に `QPACK_DECOMPRESSION_FAILED` のストリーム
+    /// エラーで拒否する (RFC 9204 Section 7.4)。
     pub(crate) fn set_max_qpack_encoded_field_section_size(&mut self, size: usize) {
         self.max_qpack_encoded_field_section_size = size;
     }
@@ -1024,8 +1094,8 @@ mod tests {
     #[test]
     fn test_request_stream_qpack_encoded_field_section_size_limit() {
         // HEADERS のペイロードが上限を超える場合は、フレームデコーダーが
-        // ペイロードを Vec へコピーする前に QPACK_DECOMPRESSION_FAILED で
-        // 拒否すること (RFC 9204 Section 7.4)。
+        // ペイロードを Vec へコピーする前に QPACK_DECOMPRESSION_FAILED の
+        // ストリームエラーで拒否すること (RFC 9204 Section 7.4)。
         let mut stream = RequestStream::new(0, Role::Server);
         stream.set_max_qpack_encoded_field_section_size(3);
         stream.receive(&[0x01, 0x04, 0x00, 0x00, 0x00, 0x00], false);
@@ -1033,9 +1103,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+                Err(Error::StreamError(ErrorCode::QpackDecompressionFailed))
             ),
-            "上限超過の HEADERS は QPACK_DECOMPRESSION_FAILED になること: {result:?}"
+            "上限超過の HEADERS は QPACK_DECOMPRESSION_FAILED のストリームエラーになること: {result:?}"
         );
 
         // 上限ちょうどの HEADERS は受理され、エンコード済みヘッダーとして
@@ -1648,6 +1718,61 @@ mod tests {
             stream.received_body(),
             b"hi",
             "拒否後も bodyLen が変わらないこと"
+        );
+    }
+
+    #[test]
+    fn test_send_body_bytes_combines_small_payload_into_one_chunk() {
+        // 4 KiB 以下のペイロードは DATA ヘッダーと結合して 1 チャンクになること。
+        // 元の Bytes が大きなバッファを共有していても、コピーで独立させる。
+        let mut stream = RequestStream::new(0, Role::Client);
+        stream
+            .send_encoded_headers(&[0x00], false, false)
+            .expect("HEADERS の送信に成功すること");
+        let headers_chunk = stream.take_send_data();
+        assert!(
+            !headers_chunk.is_empty(),
+            "HEADERS チャンクが取得できること"
+        );
+
+        stream
+            .send_body_bytes(Bytes::from_static(b"hello"), true)
+            .expect("ボディの送信に成功すること");
+        // DATA フレーム (型 0x00、長さ 5) と "hello" が 1 チャンクに収まる
+        let data_chunk = stream.take_send_data();
+        assert_eq!(data_chunk.as_ref(), &b"\x00\x05hello"[..]);
+        // データを消費した後は FIN の交付待ちになる
+        assert!(
+            stream.has_fin_pending(),
+            "データ消費後に FIN が交付待ちになること"
+        );
+    }
+
+    #[test]
+    fn test_send_body_bytes_keeps_large_payload_as_separate_chunk() {
+        // 4 KiB を超えるペイロードはヘッダーと分離し、ペイロードをコピーしないこと。
+        let mut stream = RequestStream::new(0, Role::Client);
+        stream
+            .send_encoded_headers(&[0x00], false, false)
+            .expect("HEADERS の送信に成功すること");
+        let _ = stream.take_send_data();
+
+        let payload = Bytes::from(vec![b'x'; SMALL_DATA_COPY_THRESHOLD + 1]);
+        let expected_len = payload.len();
+        stream
+            .send_body_bytes(payload.clone(), false)
+            .expect("ボディの送信に成功すること");
+        // 1 チャンク目は DATA ヘッダーのみ、2 チャンク目はペイロードそのもの
+        let header_chunk = stream.take_send_data();
+        assert!(
+            header_chunk.len() < expected_len,
+            "DATA ヘッダーのみのチャンクが取得できること"
+        );
+        let payload_chunk = stream.take_send_data();
+        assert_eq!(payload_chunk.len(), expected_len);
+        assert!(
+            payload_chunk.as_ptr() == payload.as_ptr(),
+            "ペイロードがコピーされずに同じ確保を共有すること"
         );
     }
 }

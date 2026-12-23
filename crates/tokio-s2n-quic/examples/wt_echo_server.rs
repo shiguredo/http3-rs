@@ -49,7 +49,7 @@ async fn main() -> tokio_s2n_quic::Result<()> {
                 tokio::spawn(async move {
                     while let Ok(data) = bi_stream.recv().await {
                         eprintln!("受信: {}", String::from_utf8_lossy(&data));
-                        if let Err(e) = bi_stream.send(&data).await {
+                        if let Err(e) = bi_stream.send(data).await {
                             eprintln!("送信エラー: {e}");
                             break;
                         }

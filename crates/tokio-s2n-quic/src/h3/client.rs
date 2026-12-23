@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use s2n_quic::client::Connect;
 use shiguredo_http3::{Event, Header};
 use tokio::sync::Notify;
@@ -88,6 +88,10 @@ impl H3Client {
                     break;
                 }
             }
+            // 送信に失敗した場合は受信側を閉じ、以後の `flush_qpack` の送信を
+            // 失敗させる。受信側を保持したままだと unbounded チャンネルへ
+            // QPACK データが溜まり続ける。
+            drop(qpack_rx);
             // チャンネルが閉じたらストリームを保持したまま待機
             // (接続終了まで閉じない)
             std::future::pending::<()>().await;
@@ -180,7 +184,8 @@ impl H3Client {
             let h3_stream_id = s.send_request(&headers, fin)?;
 
             if !fin {
-                s.h3_conn.send_body(h3_stream_id, &request.body, true)?;
+                s.h3_conn
+                    .send_body_bytes(h3_stream_id, request.body, true)?;
             }
 
             // h3_stream_id は Sans I/O が割り当てたもの
@@ -208,9 +213,7 @@ impl H3Client {
         flush_qpack(&self.state, &self.qpack_tx);
 
         // リクエスト送信
-        for chunk in request_data {
-            send_stream.send(chunk).await?;
-        }
+        crate::internal::send_chunks(&mut send_stream, request_data).await?;
         // FIN 交付を受領した場合のみ finish() する
         if request_fin {
             send_stream.finish()?;
@@ -228,7 +231,7 @@ impl H3Client {
         // 一本化する。`process_stream_data` (feed + drain) を使うと戻り値の `Vec<Event>` を
         // 受信ブランチ内で破棄することになり、ヘッダー・ボディ・StreamEnd が失われる。
         let mut response_headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut response_body = Vec::new();
+        let mut response_body = BytesMut::new();
         let mut finished = false;
         // ピア送信端が閉じたか (s2n-quic の `ReceiveStream::receive` は `DataRead` 状態で
         // 常に即 `Ok(None)` を返すため、FIN 受信後は `select!` の receive ブランチを
@@ -273,8 +276,8 @@ impl H3Client {
             tokio::select! {
                 received = recv_stream.receive(), if !peer_fin => {
                     let (data, fin) = match received {
-                        Ok(Some(data)) => (data.to_vec(), false),
-                        Ok(None) => (vec![], true),
+                        Ok(Some(data)) => (data, false),
+                        Ok(None) => (Bytes::new(), true),
                         Err(e) => {
                             // ピアの RESET_STREAM を sans-I/O 層に通知し、QPACK Stream
                             // Cancellation と blocked 状態の掃除、ストリーム状態の破棄を
@@ -294,7 +297,7 @@ impl H3Client {
                         .state
                         .lock()
                         .expect("mutex should not be poisoned")
-                        .feed_stream_only(stream_id, &data, fin)
+                        .feed_stream_bytes_only(stream_id, data, fin)
                     {
                         // ストリームレベルのエラーは RESET_STREAM でピアに伝える
                         // (接続は維持する: RFC 9114 Section 8)。
@@ -329,7 +332,7 @@ impl H3Client {
         Ok(H3ClientResponse {
             status,
             headers: response_headers,
-            body: response_body,
+            body: response_body.freeze(),
         })
     }
 }
@@ -359,7 +362,7 @@ pub struct H3ClientRequest {
     /// ヘッダー
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// ボディ
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl H3ClientRequest {
@@ -370,7 +373,7 @@ impl H3ClientRequest {
             path: path.into(),
             authority: None,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Bytes::new(),
         }
     }
 
@@ -381,7 +384,7 @@ impl H3ClientRequest {
             path: path.into(),
             authority: None,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Bytes::new(),
         }
     }
 
@@ -399,7 +402,7 @@ impl H3ClientRequest {
 
     /// ボディを設定する
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
-        self.body = body.into();
+        self.body = Bytes::from(body.into());
         self
     }
 }
@@ -411,7 +414,7 @@ pub struct H3ClientResponse {
     /// レスポンスヘッダー
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// レスポンスボディ
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl H3ClientResponse {
@@ -427,6 +430,6 @@ impl H3ClientResponse {
 
     /// ボディを取得する
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_ref()
     }
 }

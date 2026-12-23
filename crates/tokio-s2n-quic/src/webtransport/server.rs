@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use bytes::Bytes;
 use s2n_quic::connection::BidirectionalStreamAcceptor;
 use shiguredo_http3::webtransport::Capsule;
 use shiguredo_http3::webtransport::error::ErrorCode as WtErrorCode;
@@ -214,12 +215,6 @@ impl WtSessionRequest {
         let connect_stream_id: u64 = stream.id();
         let (mut recv_stream, mut send_stream) = stream.split();
 
-        // Sans I/O にストリームの存在を通知
-        {
-            let mut s = state.lock().expect("mutex should not be poisoned");
-            let _ = s.h3_conn.feed_stream(connect_stream_id, &[], false);
-        }
-
         // peer SETTINGS の受信を待つ (WebTransport CONNECT の検証に必要)
         // uni_task がクライアントの制御ストリームを処理して SETTINGS を注入するまで待機する
         // (draft-ietf-webtrans-http3-16 Section 3.1, 7.1)。
@@ -283,15 +278,15 @@ impl WtSessionRequest {
             tokio::select! {
                 received = recv_stream.receive() => {
                     let (data, fin) = match received {
-                        Ok(Some(data)) => (data.to_vec(), false),
-                        Ok(None) => (vec![], true),
+                        Ok(Some(data)) => (data, false),
+                        Ok(None) => (Bytes::new(), true),
                         Err(e) => return Err(crate::Error::transport(e)),
                     };
 
                     let events = match state
                         .lock()
                         .expect("mutex should not be poisoned")
-                        .process_stream_data(connect_stream_id, &data, fin)
+                        .process_stream_data_bytes(connect_stream_id, data, fin)
                     {
                         Ok(events) => events,
                         Err(e) => {
@@ -420,12 +415,7 @@ impl WtSessionRequest {
 
         // レスポンスを送信
         let mut send_stream = self.send_stream;
-        for chunk in data {
-            send_stream
-                .send(chunk)
-                .await
-                .map_err(crate::Error::transport)?;
-        }
+        crate::internal::send_chunks(&mut send_stream, data).await?;
 
         // FIN 交付を受領した場合のみ finish() する
         if fin {
@@ -592,12 +582,7 @@ async fn send_reject_response(
         (buf, fin)
     };
 
-    for chunk in data {
-        send_stream
-            .send(chunk)
-            .await
-            .map_err(crate::Error::transport)?;
-    }
+    crate::internal::send_chunks(send_stream, data).await?;
 
     if fin {
         send_stream.finish().map_err(crate::Error::transport)?;
@@ -845,7 +830,7 @@ async fn route_uni_stream(
     match header {
         UniStreamHeader::WebTransport { data_offset } => {
             // WT 単方向ストリームとして WtSession に渡す
-            let pending = type_buf[data_offset..].to_vec();
+            let pending = Bytes::from(type_buf[data_offset..].to_vec());
             let wt_recv = WtRecvStream::new(stream_id, recv_stream, pending);
             let _ = uni_tx.send(wt_recv).await;
         }

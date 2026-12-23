@@ -58,11 +58,14 @@ fn test_client_server_exchange() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(stream_id, 0); // 最初のクライアント双方向ストリーム
 
     // リクエストデータを取得
-    let (request_data, _request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    let (request_data, request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(request_fin, "FIN が交付されること");
 
-    // データ消費後、FIN を確認
-    let fin_check = client.get_stream_data(stream_id);
-    assert!(fin_check.is_none() || fin_check.expect("test must succeed").1); // データなし or FIN=true
+    // FIN 交付後は送信データを取得できない
+    assert!(
+        client.get_stream_data(stream_id).is_none(),
+        "FIN 交付後は get_stream_data が None を返すこと"
+    );
 
     // サーバーがリクエストを受信
     server.feed_stream(stream_id, &request_data, true)?;

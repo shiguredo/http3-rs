@@ -6,8 +6,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-# Bytes を所有権付きで受け渡すテストに使用する
-bytes = "1.12"
 # PBT (Property-Based Testing) は noprop を使用する
 noprop = "0.2"
 shiguredo_http3.workspace = true
+
+[dev-dependencies]
+# Bytes を所有権付きで受け渡すテストに使用する
+bytes = "1.12"

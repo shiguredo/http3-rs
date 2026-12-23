@@ -112,7 +112,7 @@ async fn peer_settings_limits_are_enforced_on_stream_open() {
     }
 
     // ピア SETTINGS のデータ上限 0 のためデータ送信はできない
-    let send_result = first.send(b"hello").await;
+    let send_result = first.send(Bytes::from_static(b"hello")).await;
     assert!(
         matches!(
             send_result,

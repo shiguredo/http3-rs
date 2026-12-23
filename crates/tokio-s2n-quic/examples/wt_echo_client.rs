@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use bytes::Bytes;
 use shiguredo_http3::{VarInt, webtransport};
 use tokio_s2n_quic::{ClientConfig, WtClient};
 
@@ -30,14 +31,15 @@ async fn main() -> tokio_s2n_quic::Result<()> {
 
     let messages = ["hello", "world", "webtransport"];
     for msg in &messages {
-        let data = msg.as_bytes().to_vec();
         eprintln!("送信: {msg}");
-        bi_stream.send(&data).await?;
+        bi_stream
+            .send(Bytes::copy_from_slice(msg.as_bytes()))
+            .await?;
 
         let recv_data = bi_stream.recv().await?;
         let echo = String::from_utf8_lossy(&recv_data);
         eprintln!("受信: {echo}");
-        assert_eq!(msg.as_bytes(), recv_data.as_slice(), "エコーが一致しない");
+        assert_eq!(msg.as_bytes(), recv_data.as_ref(), "エコーが一致しない");
     }
     eprintln!("エコーテスト完了");
 

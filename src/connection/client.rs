@@ -75,6 +75,18 @@ impl ClientConnection {
         self.inner.set_max_received_body_size(size);
     }
 
+    /// 受信バッファの上限を設定する
+    ///
+    /// 既に作成済みのリクエストストリームにも即座に反映する。
+    pub fn set_max_receive_buffer_size(&mut self, size: usize) {
+        self.inner.set_max_receive_buffer_size(size);
+    }
+
+    /// 受信バッファの上限を取得する
+    pub fn max_receive_buffer_size(&self) -> usize {
+        self.inner.max_receive_buffer_size()
+    }
+
     /// QPACK の encoded field section 長の実装上限を設定する
     ///
     /// 既に作成済みのリクエストストリームにも即座に反映する。
@@ -238,6 +250,14 @@ impl ClientConnection {
     /// (draft-ietf-webtrans-http3-15 Section 4.5)
     pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Bytes, Error> {
         self.inner.send_datagram(session_id, payload)
+    }
+
+    /// WebTransport データグラムを `Bytes` の所有権ごと受け取って送信用にエンコードする
+    ///
+    /// 入力をコピーせずにデータグラムを構築する。
+    /// (draft-ietf-webtrans-http3-15 Section 4.5)
+    pub fn send_datagram_bytes(&self, session_id: u64, payload: Bytes) -> Result<Bytes, Error> {
+        self.inner.send_datagram_bytes(session_id, payload)
     }
 
     /// ローカル開始の WebTransport ストリームを登録する

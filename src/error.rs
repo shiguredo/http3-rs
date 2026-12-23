@@ -302,7 +302,8 @@ pub enum FrameDecodeError {
     /// 実装上限を超えている
     ///
     /// RFC 9204 Section 7.4: ペイロードを `Vec` へコピーする前、QPACK の復号を
-    /// 始める前に検出する。接続層は `QPACK_DECOMPRESSION_FAILED` として扱う。
+    /// 始める前に検出する。request stream 上では `QPACK_DECOMPRESSION_FAILED`
+    /// のストリームエラーとして扱う。
     EncodedFieldSectionTooLarge,
 }
 

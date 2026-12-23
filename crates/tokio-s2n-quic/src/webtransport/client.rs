@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
+use bytes::Bytes;
 use s2n_quic::client::Connect;
 use shiguredo_http3::webtransport::Capsule;
 use shiguredo_http3::webtransport::ConnectRequest;
@@ -189,12 +190,7 @@ impl WtClient {
         };
 
         // CONNECT リクエスト送信 (fin=false: セッション中ストリームを開いたままにする)
-        for chunk in request_data {
-            send_stream
-                .send(chunk)
-                .await
-                .map_err(crate::Error::transport)?;
-        }
+        crate::internal::send_chunks(&mut send_stream, request_data).await?;
 
         // CONNECT レスポンスを待つ
         //
@@ -240,15 +236,15 @@ impl WtClient {
             tokio::select! {
                 received = recv_stream.receive() => {
                     let (data, fin) = match received {
-                        Ok(Some(data)) => (data.to_vec(), false),
-                        Ok(None) => (vec![], true),
+                        Ok(Some(data)) => (data, false),
+                        Ok(None) => (Bytes::new(), true),
                         Err(e) => return Err(crate::Error::transport(e)),
                     };
 
                     let events = match state
                         .lock()
                         .expect("mutex should not be poisoned")
-                        .process_stream_data(connect_stream_id, &data, fin)
+                        .process_stream_data_bytes(connect_stream_id, data, fin)
                     {
                         Ok(events) => events,
                         Err(e) => {
@@ -659,7 +655,7 @@ async fn route_uni_stream(
     match header {
         UniStreamHeader::WebTransport { data_offset } => {
             // WT 単方向ストリームとして WtSession に渡す
-            let pending = type_buf[data_offset..].to_vec();
+            let pending = Bytes::from(type_buf[data_offset..].to_vec());
             let wt_recv = WtRecvStream::new(stream_id, recv_stream, pending);
             let _ = uni_tx.send(wt_recv).await;
         }

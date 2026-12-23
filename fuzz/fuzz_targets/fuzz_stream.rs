@@ -1,6 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
+use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use shiguredo_http3::stream::RequestStream;
 use shiguredo_http3::{Connection, Role, Settings};
@@ -13,6 +14,8 @@ enum FuzzInput {
     ///
     /// サーバーロールでは先頭位置の WT_STREAM (0x41) が無視される分岐を網羅する。
     RequestStreamRecvServer { chunks: Vec<(Vec<u8>, bool)> },
+    /// リクエストストリーム (クライアントロール) に `Bytes` として任意データを投入する
+    RequestStreamRecvBytes { chunks: Vec<(Vec<u8>, bool)> },
     /// 制御ストリーム受信側に任意データを投入する (Connection 経由)
     ControlStreamRecv { data: Vec<u8> },
     /// リクエストストリームの送信状態遷移
@@ -29,6 +32,8 @@ enum SendOp {
     },
     /// ボディデータを送信
     SendBody { data: Vec<u8>, fin: bool },
+    /// ボディデータを `Bytes` として送信
+    SendBodyBytes { data: Vec<u8>, fin: bool },
 }
 
 fuzz_target!(|input: FuzzInput| {
@@ -63,6 +68,22 @@ fuzz_target!(|input: FuzzInput| {
                     &data
                 };
                 stream.receive(data, fin);
+                // process_raw を繰り返し呼んで全データを消費
+                loop {
+                    match stream.process_raw() {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        FuzzInput::RequestStreamRecvBytes { chunks } => {
+            let mut stream = RequestStream::new(0, Role::Client);
+            for (mut data, fin) in chunks {
+                // データサイズを制限して処理速度を確保
+                data.truncate(4096);
+                stream.receive_bytes(Bytes::from(data), fin);
                 // process_raw を繰り返し呼んで全データを消費
                 loop {
                     match stream.process_raw() {
@@ -112,6 +133,10 @@ fuzz_target!(|input: FuzzInput| {
                             &data
                         };
                         let _ = stream.send_body(data, fin);
+                    }
+                    SendOp::SendBodyBytes { mut data, fin } => {
+                        data.truncate(4096);
+                        let _ = stream.send_body_bytes(Bytes::from(data), fin);
                     }
                 }
             }

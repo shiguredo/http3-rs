@@ -1,6 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
+use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use shiguredo_http3::{Connection, Settings};
 
@@ -24,6 +25,12 @@ enum FuzzInput {
     },
     /// 双方向ストリームに任意データ
     BidiStream {
+        stream_id_base: u8,
+        data: Vec<u8>,
+        fin: bool,
+    },
+    /// 双方向ストリームに `Bytes` として任意データ
+    BidiStreamBytes {
         stream_id_base: u8,
         data: Vec<u8>,
         fin: bool,
@@ -54,6 +61,15 @@ fuzz_target!(|input: FuzzInput| {
         } => {
             let stream_id = bidi_stream_id(stream_id_base);
             let _ = conn.feed_stream(stream_id, &data, fin);
+            while let Ok(Some(_)) = conn.poll_event() {}
+        }
+        FuzzInput::BidiStreamBytes {
+            stream_id_base,
+            data,
+            fin,
+        } => {
+            let stream_id = bidi_stream_id(stream_id_base);
+            let _ = conn.feed_stream_bytes(stream_id, Bytes::from(data), fin);
             while let Ok(Some(_)) = conn.poll_event() {}
         }
         FuzzInput::MultipleFeeds { feeds } => {
