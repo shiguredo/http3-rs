@@ -21,13 +21,14 @@ Please read <https://github.com/shiguredo/oss> before use.
 
 ## 概要
 
-Rust で実装された依存 0 かつ Sans I/O な HTTP/3 と WebTransport over HTTP/3 ライブラリです。
+Rust で実装された Sans I/O な HTTP/3 と WebTransport over HTTP/3 ライブラリです。
+バイト列の共有に `bytes` クレートを使用しています。
 
 ## 特徴
 
 - Sans I/O
   - <https://sans-io.readthedocs.io/index.html>
-- 依存ライブラリ 0
+- 依存ライブラリは `bytes` のみ
 - QUIC 非依存
 - RFC 9114 (HTTP/3) および RFC 9204 (QPACK) 準拠
 - WebTransport over HTTP/3 (draft-ietf-webtrans-http3 の draft-02 / 07 / 14 / 15 / 16 / 17) サポート
@@ -308,7 +309,7 @@ draft ごとの差分とバージョンネゴシエーションの詳細は [`do
 
 ### shiguredo_http3
 
-Sans I/O な HTTP/3 ライブラリ本体です。依存ライブラリ 0 で RFC 9114 および RFC 9204 に準拠しています。
+Sans I/O な HTTP/3 ライブラリ本体です。バイト列の共有に `bytes` クレートを使用し、RFC 9114 および RFC 9204 に準拠しています。
 
 ### tokio-s2n-quic
 

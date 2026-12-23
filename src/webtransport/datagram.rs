@@ -25,6 +25,8 @@
 
 use crate::varint::{self, VarInt};
 
+use bytes::Bytes;
+
 /// `Datagram::new` のバリデーションエラー
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatagramError {
@@ -50,7 +52,7 @@ pub struct Datagram {
     /// WebTransport セッション ID (CONNECT ストリーム ID)
     pub session_id: u64,
     /// WebTransport ペイロード
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
 }
 
 /// デコードエラー
@@ -81,7 +83,7 @@ impl Datagram {
     /// `Err(DatagramError::InvalidSessionId)` を返す。
     ///
     /// Sans I/O 境界として呼び出し側にエラー判定を委ねるため、パニックしない。
-    pub fn new(session_id: u64, payload: Vec<u8>) -> Result<Self, DatagramError> {
+    pub fn new(session_id: u64, payload: impl Into<Bytes>) -> Result<Self, DatagramError> {
         // session_id は QUIC ストリーム ID であり、RFC 9000 Section 16 の VarInt 範囲
         // (`0..=2^62 - 1`) に収まらなければならない。
         // この検査は `encode` (Quarter Stream ID をエンコードする) の安全性を構造的に
@@ -94,7 +96,7 @@ impl Datagram {
         }
         Ok(Self {
             session_id,
-            payload,
+            payload: payload.into(),
         })
     }
 
@@ -141,7 +143,7 @@ impl Datagram {
         let session_id = qsi
             .checked_mul(4)
             .expect("qsi * 4 fits in u64 (qsi <= 2^60 - 1)");
-        let payload = buf[varint_len..].to_vec();
+        let payload = Bytes::copy_from_slice(&buf[varint_len..]);
         let consumed = buf.len();
         Ok((
             Self {

@@ -331,6 +331,7 @@ fn prop_previous_wt_settings_reduction_only_for_old_draft() -> noprop::TestResul
 // =============================================================================
 
 mod webtransport_buffering {
+    use bytes::Bytes;
     use noprop::TestCaseContext;
     use pbt::strategies::sample_len;
     use shiguredo_http3::webtransport::stream::StreamHeader;
@@ -371,7 +372,7 @@ mod webtransport_buffering {
     ///
     /// 戻り値のクライアント制御ストリームデータは、サーバーへの SETTINGS 投入を
     /// 遅らせた状態から各プロパティを開始するために呼び出し側へ返す。
-    fn connection_pair() -> (ServerConnection, ClientConnection, Vec<u8>) {
+    fn connection_pair() -> (ServerConnection, ClientConnection, Bytes) {
         let mut server =
             ServerConnection::new(Settings::new().enable_webtransport_server(draft17_settings()));
         server
@@ -469,7 +470,7 @@ mod webtransport_buffering {
     }
 
     /// サーバーが 2xx レスポンスを生成し、クライアントにはまだ投入しない
-    fn start_response(server: &mut ServerConnection, session_id: u64) -> Vec<u8> {
+    fn start_response(server: &mut ServerConnection, session_id: u64) -> Bytes {
         let response =
             vec![Header::new(b":status", b"200").expect("テスト用のヘッダー作成に成功すること")];
         server
@@ -547,7 +548,7 @@ mod webtransport_buffering {
                 Event::WebTransport(WebTransportEvent::BidiStreamData {
                     stream_id: event_stream_id,
                     data,
-                }) if *event_stream_id == stream_id => Some(data.as_slice()),
+                }) if *event_stream_id == stream_id => Some(data.as_ref()),
                 _ => None,
             })
             .flatten()
@@ -880,7 +881,7 @@ mod webtransport_buffering {
                 .iter()
                 .filter_map(|event| match event {
                     Event::WebTransport(WebTransportEvent::Datagram { payload, .. }) => {
-                        Some(payload.clone())
+                        Some(payload.to_vec())
                     }
                     _ => None,
                 })
@@ -918,7 +919,7 @@ mod webtransport_buffering {
                 events.iter().any(|event| matches!(
                     event,
                     Event::WebTransport(WebTransportEvent::Datagram { payload, .. })
-                        if payload == b"after-datagram"
+                        if payload.as_ref() == b"after-datagram"
                 )),
                 "確立後の新しい datagram が配送されること: {events:?}"
             );

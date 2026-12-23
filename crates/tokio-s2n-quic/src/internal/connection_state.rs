@@ -6,6 +6,8 @@ use shiguredo_http3::{
     ClientConnection, Event, H3InitData, Header, ServerConnection, Settings as H3Settings,
 };
 
+use bytes::Bytes;
+
 use super::UniRecvAction;
 
 /// サーバー側 HTTP/3 接続状態
@@ -50,7 +52,7 @@ impl ServerConnectionState {
     ///
     /// エンコーダーストリーム / デコーダーストリームに蓄積されたデータを
     /// (stream_id, data) のペアで返す。
-    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Bytes)> {
         let mut result = Vec::new();
         for stream_id in [self.encoder_stream_id, self.decoder_stream_id]
             .into_iter()
@@ -106,7 +108,7 @@ impl ServerConnectionState {
     }
 
     /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         self.h3_conn.take_stream_data(stream_id)
     }
 
@@ -219,7 +221,7 @@ impl ClientConnectionState {
     ///
     /// エンコーダーストリーム / デコーダーストリームに蓄積されたデータを
     /// (stream_id, data) のペアで返す。
-    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn drain_qpack_data(&mut self) -> Vec<(u64, Bytes)> {
         let mut result = Vec::new();
         for stream_id in [self.encoder_stream_id, self.decoder_stream_id]
             .into_iter()
@@ -269,7 +271,7 @@ impl ClientConnectionState {
     }
 
     /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         self.h3_conn.take_stream_data(stream_id)
     }
 
@@ -510,15 +512,19 @@ mod tests {
             .prepare_response(stream_id, &response, b"hello")
             .expect("テスト用のレスポンス準備に成功すること");
 
-        let (data, fin) = state
-            .get_stream_data(stream_id)
-            .expect("送信データがあること");
-        assert!(!data.is_empty(), "レスポンスデータが生成されること");
-        assert!(!fin, "データ取得時点では FIN ではないこと");
-        let (_, fin) = state
-            .get_stream_data(stream_id)
-            .expect("追加要求で FIN が交付されること");
-        assert!(fin, "追加取得で FIN が交付されること");
+        let mut data_len = 0usize;
+        loop {
+            let (data, fin) = state
+                .get_stream_data(stream_id)
+                .expect("送信データがあること");
+            if fin {
+                assert!(data.is_empty(), "FIN 交付時はデータが空であること");
+                break;
+            }
+            assert!(!data.is_empty(), "レスポンスデータが生成されること");
+            data_len += data.len();
+        }
+        assert!(data_len > 0, "レスポンスデータが生成されること");
     }
 
     /// ストリームデータの feed エラーが透過される

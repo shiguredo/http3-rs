@@ -84,7 +84,7 @@ pub struct H3ServerConnection {
     /// 接続ハンドル
     _handle: s2n_quic::connection::Handle,
     /// QPACK データ送信チャンネル
-    qpack_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    qpack_tx: mpsc::UnboundedSender<(u64, Bytes)>,
     /// QPACK ブロック解除通知
     ///
     /// uni タスクが QPACK エンコーダーストリームの更新を `feed_stream_only` した後に
@@ -119,21 +119,15 @@ impl H3ServerConnection {
         };
 
         // 初期データを各ストリームに送信
-        control_send
-            .send(Bytes::from(init_data.control_data))
-            .await?;
-        encoder_send
-            .send(Bytes::from(init_data.encoder_data))
-            .await?;
-        decoder_send
-            .send(Bytes::from(init_data.decoder_data))
-            .await?;
+        control_send.send(init_data.control_data).await?;
+        encoder_send.send(init_data.encoder_data).await?;
+        decoder_send.send(init_data.decoder_data).await?;
 
         let encoder_stream_id = init_data.encoder_stream_id;
         let decoder_stream_id = init_data.decoder_stream_id;
 
         // QPACK データ送信用チャンネル
-        let (qpack_tx, mut qpack_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+        let (qpack_tx, mut qpack_rx) = mpsc::unbounded_channel::<(u64, Bytes)>();
 
         // QPACK ストリーム送信タスク
         // エンコーダーストリームとデコーダーストリームを保持し、
@@ -142,9 +136,9 @@ impl H3ServerConnection {
         let qpack_task = tokio::spawn(async move {
             while let Some((stream_id, data)) = qpack_rx.recv().await {
                 let send_result = if stream_id == encoder_stream_id {
-                    encoder_send.send(Bytes::from(data)).await
+                    encoder_send.send(data).await
                 } else if stream_id == decoder_stream_id {
-                    decoder_send.send(Bytes::from(data)).await
+                    decoder_send.send(data).await
                 } else {
                     continue;
                 };
@@ -398,7 +392,7 @@ impl H3ServerConnection {
 /// QPACK ストリームの送信待ちデータをドレインしてチャンネルに送信する
 fn flush_qpack(
     state: &Arc<StdMutex<ServerConnectionState>>,
-    tx: &mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    tx: &mpsc::UnboundedSender<(u64, Bytes)>,
 ) {
     let data = state
         .lock()
@@ -420,7 +414,7 @@ pub struct H3Request {
     /// 接続状態
     state: Arc<StdMutex<ServerConnectionState>>,
     /// QPACK データ送信チャンネル
-    qpack_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    qpack_tx: mpsc::UnboundedSender<(u64, Bytes)>,
     /// 送信ストリーム (&self で使うため StdMutex<Option<>> で保持)
     send_stream: StdMutex<Option<SendStream>>,
 }
@@ -483,7 +477,9 @@ impl H3Request {
             let mut data = Vec::new();
             let mut fin = false;
             while let Some((chunk, f)) = s.get_stream_data(self.stream_id) {
-                data.extend_from_slice(&chunk);
+                if !chunk.is_empty() {
+                    data.push(chunk);
+                }
                 fin = f;
                 if fin {
                     break;
@@ -503,10 +499,12 @@ impl H3Request {
             .take()
             .ok_or_else(|| crate::Error::InvalidState("response already sent".to_string()))?;
 
-        send_stream
-            .send(Bytes::from(data))
-            .await
-            .map_err(crate::Error::transport)?;
+        for chunk in data {
+            send_stream
+                .send(chunk)
+                .await
+                .map_err(crate::Error::transport)?;
+        }
 
         // FIN 交付を受領した場合のみ finish() する
         if fin {

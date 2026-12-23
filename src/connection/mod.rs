@@ -49,6 +49,8 @@ use wt_types::{WtSession, WtSessionState};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use bytes::Bytes;
+
 use crate::error::{Error, ErrorCode};
 use crate::event::{Event, WebTransportEvent};
 use crate::limits::Limits;
@@ -80,15 +82,15 @@ pub struct H3InitData {
     /// 制御ストリーム ID
     pub control_stream_id: u64,
     /// 制御ストリームの初期データ (SETTINGS フレーム)
-    pub control_data: Vec<u8>,
+    pub control_data: Bytes,
     /// QPACK エンコーダーストリーム ID
     pub encoder_stream_id: u64,
     /// QPACK エンコーダーストリームの初期データ (stream type)
-    pub encoder_data: Vec<u8>,
+    pub encoder_data: Bytes,
     /// QPACK デコーダーストリーム ID
     pub decoder_stream_id: u64,
     /// QPACK デコーダーストリームの初期データ (stream type)
-    pub decoder_data: Vec<u8>,
+    pub decoder_data: Bytes,
 }
 
 /// 接続ロール
@@ -304,6 +306,24 @@ struct PendingWtBidiPreNegotiation {
     data: Vec<u8>,
     /// FIN 受信済みかどうか
     fin: bool,
+}
+
+/// 双方向ストリームへ渡す受信データ
+enum StreamData<'a> {
+    /// 借用スライス (受信バッファが空でも fast-path を使わない)
+    Borrowed(&'a [u8]),
+    /// 所有権付き `Bytes` (受信バッファが空ならゼロコピーで保持する)
+    Owned(Bytes),
+}
+
+impl StreamData<'_> {
+    /// 入力バイト数を返す
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(data) => data.len(),
+            Self::Owned(data) => data.len(),
+        }
+    }
 }
 
 impl Connection {
@@ -782,6 +802,82 @@ impl Connection {
             // ストリームが両方向クローズ + 送信完了済みなら除去する
             // (受信経路からも除去条件を満たすことがあるため。エラー経路でも
             //  セッション終了 (tombstone) 済みの CONNECT ストリームは除去する)
+            self.remove_stream_if_done(stream_id);
+            result?;
+            Ok(())
+        })();
+
+        self.remember_connection_error(result)
+    }
+
+    /// QUIC からストリームデータを `Bytes` として受信
+    ///
+    /// `feed_stream` と同じ処理を行うが、リクエストストリームでは入力の
+    /// `Bytes` をコピーせず保持し、フレームペイロードもゼロコピーで取り出す。
+    /// WebTransport など `Bytes` をそのまま保持しない経路は既存の処理へ
+    /// フォールバックする。
+    pub fn feed_stream_bytes(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> Result<(), Error> {
+        if let Some(ref err) = self.error {
+            return Err(err.clone());
+        }
+
+        let result = (|| {
+            let kind = StreamKind::from_stream_id(stream_id);
+
+            if kind.is_unidirectional() {
+                self.handle_unidirectional_stream(stream_id, &data, fin)?;
+                return Ok(());
+            }
+
+            if self.role == Role::Client && kind.is_server_initiated() {
+                if self.is_wt_fully_negotiated() {
+                    self.handle_wt_bidi_stream(stream_id, &data, fin)?;
+                    return Ok(());
+                }
+                return Err(Error::ConnectionError(ErrorCode::StreamCreationError));
+            }
+
+            if self.wt_bidi_streams.contains_key(&stream_id)
+                || self.pending_wt_bidi_streams.contains_key(&stream_id)
+            {
+                self.handle_wt_bidi_stream(stream_id, &data, fin)?;
+                return Ok(());
+            }
+
+            if self.pending_bidi_dispatch.contains_key(&stream_id) {
+                return self.dispatch_client_bidi_stream(stream_id, &data, fin);
+            }
+
+            if self.ignored_pre_negotiation_wt_bidi.contains(&stream_id) {
+                return Ok(());
+            }
+
+            if self
+                .pending_wt_bidi_pre_negotiation
+                .contains_key(&stream_id)
+            {
+                return self.buffer_pre_negotiation_wt_bidi(stream_id, &data, fin);
+            }
+
+            if self.role == Role::Server
+                && kind.is_client_initiated()
+                && !self.streams.contains_key(&stream_id)
+            {
+                // 先頭バイトが 1 バイト varint のフレームタイプならリクエスト
+                // ストリームと確定できる。WebTransport の判定が必要な場合や
+                // varint が未完の場合は既存のディスパッチ経路へ委譲する。
+                if data.first().is_some_and(|first| first >> 6 == 0) {
+                    return self.handle_bidirectional_stream_bytes(stream_id, data, fin);
+                }
+                return self.dispatch_client_bidi_stream(stream_id, &data, fin);
+            }
+
+            let result = self.handle_bidirectional_stream_bytes(stream_id, data, fin);
             self.remove_stream_if_done(stream_id);
             result?;
             Ok(())
@@ -1641,12 +1737,37 @@ impl Connection {
         data: &[u8],
         fin: bool,
     ) -> Result<(), Error> {
+        self.handle_bidirectional_stream_input(stream_id, StreamData::Borrowed(data), fin)
+    }
+
+    /// 双方向ストリームを処理 (`Bytes` 入力)
+    ///
+    /// 受信バッファが空なら入力をコピーせず保持し、フレームペイロードも
+    /// ゼロコピーで取り出す。
+    fn handle_bidirectional_stream_bytes(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> Result<(), Error> {
+        self.handle_bidirectional_stream_input(stream_id, StreamData::Owned(data), fin)
+    }
+
+    /// 双方向ストリームを処理 (入力型を問わない共通処理)
+    fn handle_bidirectional_stream_input(
+        &mut self,
+        stream_id: u64,
+        data: StreamData<'_>,
+        fin: bool,
+    ) -> Result<(), Error> {
+        let data_len = data.len();
+
         // 終了済みセッション (tombstone) の CONNECT ストリームへの遅延 DATA は
         // H3_MESSAGE_ERROR で拒否する (zombie Pending セッションの再生成を防ぐ)。
         // FIN のみの場合は受理して何もしない (正常な終了手順のため)。
         // (draft-ietf-webtrans-http3-16 Section 6)
         if self.closed_wt_sessions.contains(&stream_id) {
-            if data.is_empty() && fin {
+            if data_len == 0 && fin {
                 return Ok(());
             }
             return Err(Error::StreamError(ErrorCode::MessageError));
@@ -1676,11 +1797,16 @@ impl Connection {
         // QPACK ブロック中のストリームはデータを内部バッファに保持する。
         // 追記前に上限を検査し、上限を超えるメモリを確保しない
         // (RFC 9204 Section 7.4)。
-        self.check_qpack_blocked_buffer_limit(stream_id, data.len())?;
+        self.check_qpack_blocked_buffer_limit(stream_id, data_len)?;
+        // 非ブロック時も受信バッファの上限を超えないことを確認する。
+        self.check_receive_buffer_limit(stream_id, data_len)?;
 
         // まずデータを受信 (ストリームの内部バッファに追加)
         if let Some(stream) = self.streams.get_mut(&stream_id) {
-            stream.receive(data, fin);
+            match data {
+                StreamData::Borrowed(data) => stream.receive(data, fin),
+                StreamData::Owned(data) => stream.receive_bytes(data, fin),
+            }
         }
 
         // QPACK ブロック中のストリームはフレーム解析を停止する (nghttp3 方式)
@@ -1721,6 +1847,26 @@ impl Connection {
         let buffered = stream.qpack_blocked_buffer_len();
         if buffered.saturating_add(additional) > stream.max_qpack_blocked_bytes() {
             return Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed));
+        }
+        Ok(())
+    }
+
+    /// 非ブロック時の受信バッファ上限を検査する
+    ///
+    /// QPACK ブロック中は [`Self::check_qpack_blocked_buffer_limit`] が
+    /// `QPACK_DECOMPRESSION_FAILED` を返すため、ここでは非ブロック時のみ
+    /// 受信バッファの上限を `H3_EXCESSIVE_LOAD` で検査する。上限は
+    /// QPACK ブロック時に使うバッファ上限と同じ値を使う。
+    fn check_receive_buffer_limit(&self, stream_id: u64, additional: usize) -> Result<(), Error> {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(());
+        };
+        if stream.is_qpack_blocked() {
+            return Ok(());
+        }
+        let buffered = stream.qpack_blocked_buffer_len();
+        if buffered.saturating_add(additional) > stream.max_qpack_blocked_bytes() {
+            return Err(Error::ConnectionError(ErrorCode::ExcessiveLoad));
         }
         Ok(())
     }
@@ -2125,20 +2271,69 @@ impl Connection {
     /// `get_stream_data()` + `consume_stream_data()` を一度に行う convenience メソッド。
     /// データがない場合は `None` を返す。
     ///
-    /// FIN を設定していないストリームでは送信バッファの全データが 1 回の呼び出しで返る。
+    /// 送信バッファが複数のチャンクに分かれている場合、1 回の呼び出しでは先頭の
+    /// チャンクだけを返す。残りのチャンクは再度呼び出して取り出す。
     /// FIN を設定済みのストリームでは、データが全て返った後の追加呼び出しで
     /// `(空, fin=true)` が返り、FIN 交付後は `None` を返す (FIN は 1 回だけ交付される)。
     /// 送信方向クローズ (FIN) を QUIC 層へ渡すためにはデータ消費後にもう一度呼び出すこと
     /// (RFC 9114 Section 4.1)。
-    pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
-        let (data, fin) = self.get_stream_data(stream_id)?;
-        if data.is_empty() && !fin {
-            return None;
+    pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
+        // FIN 交付前チェック。FIN はデータ全消費後にのみ交付されるため、
+        // ここで返すデータは必ず空になる。
+        let fin_pending = self.streams.get_mut(&stream_id).is_some_and(|s| {
+            if s.has_fin_pending() {
+                s.mark_fin_sent();
+                true
+            } else {
+                false
+            }
+        });
+        if fin_pending {
+            // WT CONNECT ストリームのローカル側 FIN 交付時はセッションを終了する
+            // (draft-ietf-webtrans-http3-16 Section 6)
+            if self.wt_sessions.contains_key(&stream_id) {
+                self.terminate_wt_session(stream_id);
+            }
+            self.remove_stream_if_done(stream_id);
+            return Some((Bytes::new(), true));
         }
-        let data = data.to_vec();
-        let len = data.len();
-        self.consume_stream_data(stream_id, len);
-        Some((data, fin))
+
+        // 制御ストリーム
+        if self.control_send.stream_id() == Some(stream_id) {
+            let data = self.control_send.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // QPACK エンコーダーストリーム
+        if self.encoder_stream_id == Some(stream_id) {
+            let data = self.encoder_stream.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // QPACK デコーダーストリーム
+        if self.decoder_stream_id == Some(stream_id) {
+            let data = self.decoder_stream.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // リクエストストリーム
+        let data = if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.take_send_data()
+        } else {
+            Bytes::new()
+        };
+        if !data.is_empty() {
+            self.remove_stream_if_done(stream_id);
+            return Some((data, false));
+        }
+
+        None
     }
 
     /// ストリームの送信データを消費
@@ -2466,6 +2661,25 @@ impl Connection {
                 .ok_or(Error::StreamNotFound(stream_id))?;
 
             stream.send_body(data, fin)
+        })();
+        self.remember_connection_error(result)
+    }
+
+    /// `Bytes` を所有権ごと受け取ってボディを送信
+    ///
+    /// 大きなペイロードでは DATA フレームのヘッダーだけを小さくエンコードし、
+    /// ペイロードの `Bytes` はコピーせず送信バッファへ積む。送信データは
+    /// [`Self::take_stream_data`] または [`Self::get_stream_data`] でチャンク単位に
+    /// 取り出す。
+    pub fn send_body_bytes(&mut self, stream_id: u64, data: Bytes, fin: bool) -> Result<(), Error> {
+        let result = (|| {
+            self.check_error_state()?;
+            let stream = self
+                .streams
+                .get_mut(&stream_id)
+                .ok_or(Error::StreamNotFound(stream_id))?;
+
+            stream.send_body_bytes(data, fin)
         })();
         self.remember_connection_error(result)
     }
@@ -2836,7 +3050,7 @@ mod tests {
         conn.next_stream_id = 4;
 
         let mut stream = RequestStream::new(4, Role::Client);
-        stream.set_qpack_blocked(true, 1, Some((b"encoded".to_vec(), false)));
+        stream.set_qpack_blocked(true, 1, Some((b"encoded".to_vec().into(), false)));
         conn.streams.insert(4, stream);
         conn.blocked_by_ricnt.insert((1, 4));
 
@@ -3133,7 +3347,7 @@ mod tests {
         let (initial, _) = conn
             .take_stream_data(10)
             .expect("デコーダーストリームの初期データを取得できる");
-        assert_eq!(initial, [0x03], "デコーダーストリームの type は 0x03");
+        assert_eq!(&initial[..], &[0x03], "デコーダーストリームの type は 0x03");
 
         conn.stop_sending(stream_id, 0)
             .expect("STOP_SENDING を処理できる");
@@ -3233,12 +3447,12 @@ mod tests {
         valid_buf.truncate(valid_len);
 
         let mut malformed_stream = RequestStream::new(0, Role::Server);
-        malformed_stream.set_qpack_blocked(true, 1, Some((malformed_buf, false)));
+        malformed_stream.set_qpack_blocked(true, 1, Some((malformed_buf.into(), false)));
         conn.streams.insert(0, malformed_stream);
         conn.blocked_by_ricnt.insert((1, 0));
 
         let mut valid_stream = RequestStream::new(4, Role::Server);
-        valid_stream.set_qpack_blocked(true, 1, Some((valid_buf, false)));
+        valid_stream.set_qpack_blocked(true, 1, Some((valid_buf.into(), false)));
         conn.streams.insert(4, valid_stream);
         conn.blocked_by_ricnt.insert((1, 4));
 
@@ -3412,7 +3626,7 @@ mod tests {
         // 他ストリームのイベントは除去しない
         conn.events.push_back(Event::Data {
             stream_id: 4,
-            data: b"other".to_vec(),
+            data: b"other".to_vec().into(),
         });
         // StreamEnd は通常の解除経路では積まれないため、直接積んで除去を確認する。
         conn.events.push_back(Event::StreamEnd { stream_id: 0 });
@@ -3641,7 +3855,7 @@ mod tests {
         let (initial, _) = conn
             .take_stream_data(10)
             .expect("デコーダーストリームの初期データを取得できる");
-        assert_eq!(initial, [0x03], "デコーダーストリームの type は 0x03");
+        assert_eq!(&initial[..], &[0x03], "デコーダーストリームの type は 0x03");
 
         conn.stream_reset(stream_id, 0, 0)
             .expect("RESET_STREAM を処理できる");
@@ -3650,8 +3864,8 @@ mod tests {
             .take_stream_data(10)
             .expect("Stream Cancellation を取得できる");
         assert_eq!(
-            data,
-            [0x40],
+            &data[..],
+            &[0x40],
             "RESET_STREAM ではストリーム 0 の Stream Cancellation を送ること"
         );
     }
@@ -3853,7 +4067,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::UniStreamData {
                 stream_id: 2,
                 ref data,
-            }) if data == &[0xAA, 0xBB]
+            }) if data.as_ref() == [0xAA, 0xBB]
         ));
     }
 
@@ -3885,7 +4099,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::UniStreamData {
                 stream_id: 2,
                 ref data,
-            }) if data == &[0xCC, 0xDD]
+            }) if data.as_ref() == [0xCC, 0xDD]
         ));
     }
 
@@ -4146,7 +4360,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 1,
                 ref data,
-            }) if data == &[0xAA, 0xBB]
+            }) if data.as_ref() == [0xAA, 0xBB]
         ));
     }
 
@@ -4177,7 +4391,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 1,
                 ref data,
-            }) if data == &[0xCC, 0xDD]
+            }) if data.as_ref() == [0xCC, 0xDD]
         ));
     }
 
@@ -4341,7 +4555,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 0,
                 ref data,
-            }) if data == &[0xAA, 0xBB]
+            }) if data.as_ref() == [0xAA, 0xBB]
         ));
     }
 
@@ -4474,7 +4688,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 4,
                 ref data,
-            }) if data == &[0xAA, 0xBB]
+            }) if data.as_ref() == [0xAA, 0xBB]
         ));
     }
 
@@ -4497,7 +4711,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 1,
                 ref data,
-            }) if data == &[0xCC, 0xDD]
+            }) if data.as_ref() == [0xCC, 0xDD]
         ));
     }
 
@@ -4557,7 +4771,7 @@ mod tests {
             Event::WebTransport(WebTransportEvent::BidiStreamData {
                 stream_id: 1,
                 ref data,
-            }) if data == &[0xAA]
+            }) if data.as_ref() == [0xAA]
         ));
         let event = conn
             .poll_event()

@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use bytes::Bytes;
 use s2n_quic::client::Connect;
 use shiguredo_http3::webtransport::Capsule;
 use shiguredo_http3::webtransport::ConnectRequest;
@@ -67,19 +66,13 @@ impl WtClient {
 
         // 各ストリームの初期化データを送信
         if !init_data.control_data.is_empty() {
-            control_send
-                .send(Bytes::from(init_data.control_data))
-                .await?;
+            control_send.send(init_data.control_data).await?;
         }
         if !init_data.encoder_data.is_empty() {
-            encoder_send
-                .send(Bytes::from(init_data.encoder_data))
-                .await?;
+            encoder_send.send(init_data.encoder_data).await?;
         }
         if !init_data.decoder_data.is_empty() {
-            decoder_send
-                .send(Bytes::from(init_data.decoder_data))
-                .await?;
+            decoder_send.send(init_data.decoder_data).await?;
         }
 
         // CONNECT リクエスト (双方向ストリーム) を開く
@@ -186,16 +179,22 @@ impl WtClient {
 
             // CONNECT リクエストは fin=false のため、データのみを取得する
             // (fin 交付は発生しない)
-            s.get_stream_data(h3_stream_id)
-                .map(|(data, _fin)| data)
-                .unwrap_or_default()
+            let mut request_data = Vec::new();
+            while let Some((data, _fin)) = s.get_stream_data(h3_stream_id) {
+                if !data.is_empty() {
+                    request_data.push(data);
+                }
+            }
+            request_data
         };
 
         // CONNECT リクエスト送信 (fin=false: セッション中ストリームを開いたままにする)
-        send_stream
-            .send(Bytes::from(request_data))
-            .await
-            .map_err(crate::Error::transport)?;
+        for chunk in request_data {
+            send_stream
+                .send(chunk)
+                .await
+                .map_err(crate::Error::transport)?;
+        }
 
         // CONNECT レスポンスを待つ
         //

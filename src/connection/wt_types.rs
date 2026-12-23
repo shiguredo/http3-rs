@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
+
 use crate::webtransport::session::flow_control::{DataFlowControl, DirectionalStreamFlowControl};
 
 /// `Connection::associate_or_buffer_stream` の結果
@@ -76,7 +78,7 @@ pub(crate) struct WtSession {
     pub(crate) buffered_streams: Vec<u64>,
     pub(crate) buffered_stream_entries: HashMap<u64, BufferedStreamEntry>,
     /// セッション確立前のバッファリングされたデータグラム (Section 4.6)
-    pub(crate) buffered_datagrams: Vec<Vec<u8>>,
+    pub(crate) buffered_datagrams: Vec<Bytes>,
     /// CONNECT ストリーム上の Capsule デコードバッファ (Section 5.6)
     ///
     /// Capsule が複数の DATA フレームにまたがる場合のバッファリング用。
@@ -396,7 +398,7 @@ impl WtSession {
     ///
     /// バッファ上限を超えた場合は `false` を返す。
     /// 呼び出し元はデータグラムを破棄すること。
-    pub(crate) fn buffer_datagram(&mut self, data: Vec<u8>) -> bool {
+    pub(crate) fn buffer_datagram(&mut self, data: Bytes) -> bool {
         if self.buffered_datagrams.len() >= crate::webtransport::session::MAX_BUFFERED_DATAGRAMS {
             return false;
         }
@@ -405,7 +407,7 @@ impl WtSession {
     }
 
     /// バッファリングされたデータグラムを取り出す (セッション確立後に呼び出す)
-    pub(crate) fn take_buffered_datagrams(&mut self) -> Vec<Vec<u8>> {
+    pub(crate) fn take_buffered_datagrams(&mut self) -> Vec<Bytes> {
         std::mem::take(&mut self.buffered_datagrams)
     }
 }

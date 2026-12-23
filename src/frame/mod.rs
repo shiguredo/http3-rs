@@ -14,12 +14,14 @@
 mod decoder;
 mod encoder;
 
-pub(crate) use decoder::decode_frame_type;
 pub use decoder::{FrameHeader, decode_frame, decode_frame_header, decode_frame_with_limit};
+pub(crate) use decoder::{decode_frame_bytes, decode_frame_type};
 pub use encoder::{encode_frame, encode_frame_header, encoded_frame_len};
 
 use core::fmt;
 use std::collections::HashSet;
+
+use bytes::Bytes;
 
 use crate::settings::{Setting, SettingError};
 use crate::varint::VarInt;
@@ -160,14 +162,14 @@ impl core::error::Error for UnknownFrameError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownFrame {
     frame_type: VarInt,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 impl UnknownFrame {
     /// 未知フレームを構築する
     ///
     /// エラー条件は [`UnknownFrameError`] の各バリアントを参照。
-    pub fn new(frame_type: VarInt, payload: Vec<u8>) -> Result<Self, UnknownFrameError> {
+    pub fn new(frame_type: VarInt, payload: impl Into<Bytes>) -> Result<Self, UnknownFrameError> {
         let t = frame_type.get();
         if FrameType::from_type(t).is_some() {
             return Err(UnknownFrameError::KnownFrameType { frame_type });
@@ -177,7 +179,7 @@ impl UnknownFrame {
         }
         Ok(Self {
             frame_type,
-            payload,
+            payload: payload.into(),
         })
     }
 
@@ -199,13 +201,13 @@ impl UnknownFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPayload {
     /// ペイロードデータ
-    data: Vec<u8>,
+    data: Bytes,
 }
 
 impl DataPayload {
     /// 新しい DATA ペイロードを作成
-    pub fn new(data: Vec<u8>) -> Self {
-        Self { data }
+    pub fn new(data: impl Into<Bytes>) -> Self {
+        Self { data: data.into() }
     }
 
     /// ペイロードバイト列の参照を返す
@@ -214,7 +216,7 @@ impl DataPayload {
     }
 
     /// ペイロードバイト列を所有権付きで取り出す
-    pub fn into_data(self) -> Vec<u8> {
+    pub fn into_data(self) -> Bytes {
         self.data
     }
 
@@ -236,14 +238,14 @@ impl DataPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadersPayload {
     /// QPACK エンコード済みヘッダーブロック
-    encoded_field_section: Vec<u8>,
+    encoded_field_section: Bytes,
 }
 
 impl HeadersPayload {
     /// 新しい HEADERS ペイロードを作成
-    pub fn new(encoded_field_section: Vec<u8>) -> Self {
+    pub fn new(encoded_field_section: impl Into<Bytes>) -> Self {
         Self {
-            encoded_field_section,
+            encoded_field_section: encoded_field_section.into(),
         }
     }
 
@@ -253,7 +255,7 @@ impl HeadersPayload {
     }
 
     /// QPACK 符号化済みヘッダーブロックを所有権付きで取り出す
-    pub fn into_encoded_field_section(self) -> Vec<u8> {
+    pub fn into_encoded_field_section(self) -> Bytes {
         self.encoded_field_section
     }
 

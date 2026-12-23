@@ -11,6 +11,8 @@
 
 use std::fmt;
 
+use bytes::Bytes;
+
 use crate::error::QpackError;
 
 use super::DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE;
@@ -232,6 +234,13 @@ impl EncoderStream {
     /// 送信データを取得
     pub fn get_data(&self) -> &[u8] {
         &self.send_buffer
+    }
+
+    /// 送信データを `Bytes` として取り出す
+    ///
+    /// 送信バッファ全体を所有権ごと取り出すため、ペイロードのコピーは発生しない。
+    pub fn take_data(&mut self) -> Bytes {
+        Bytes::from(std::mem::take(&mut self.send_buffer))
     }
 
     /// 送信データを消費

@@ -7,6 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
+use bytes::Bytes;
 use shiguredo_http3::webtransport::DraftVersion;
 use shiguredo_http3::{ClientConnection, Event, Header, ServerConnection, Settings};
 use shiguredo_ngtcp2_tokio::{
@@ -200,7 +201,7 @@ impl H3Connection {
     }
 
     /// ストリームの送信データを取り出す
-    fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    fn take_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         match self {
             Self::Client(conn) => conn.take_stream_data(stream_id),
             Self::Server(conn) => conn.take_stream_data(stream_id),
@@ -217,7 +218,7 @@ impl H3Connection {
     }
 
     /// WebTransport データグラムを送信用にエンコードする
-    fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Vec<u8>> {
+    fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Bytes> {
         let encoded = match self {
             Self::Client(conn) => conn.send_datagram(session_id, payload)?,
             Self::Server(conn) => conn.send_datagram(session_id, payload)?,
@@ -882,7 +883,7 @@ mod tests {
         state.events.push_back(Event::HeadersEnd { stream_id: 4 });
         state.events.push_back(Event::Data {
             stream_id: 4,
-            data: b"body".to_vec(),
+            data: Bytes::from_static(b"body"),
         });
         state.events.push_back(Event::StreamEnd { stream_id: 4 });
 

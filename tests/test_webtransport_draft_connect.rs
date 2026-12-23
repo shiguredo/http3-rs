@@ -14,6 +14,7 @@
 //! (draft-ietf-webtrans-http3-17 Section 9.2)。
 //! SETTINGS 単体のコードポイント対応は tests/test_webtransport_settings.rs で扱う。
 
+use bytes::Bytes;
 use shiguredo_http3::qpack::Encoder;
 use shiguredo_http3::webtransport::DraftVersion;
 use shiguredo_http3::{
@@ -55,7 +56,7 @@ fn build_headers_frame(headers: &[Header]) -> Vec<u8> {
 
 /// draft-02 クライアントの SETTINGS を持つ Connection を作成し、
 /// 制御ストリームデータを返す
-fn build_draft02_client_ctrl() -> Vec<u8> {
+fn build_draft02_client_ctrl() -> Bytes {
     let wt = webtransport::Settings::new().enable_webtransport_draft02(true);
     // draft-02 では enable_connect_protocol は不要
     let settings = Settings {
@@ -73,7 +74,7 @@ fn build_draft02_client_ctrl() -> Vec<u8> {
 /// draft-07 クライアントの SETTINGS を持つ Connection を作成し、
 /// 制御ストリームデータを返す
 /// Safari と同じパターン: ENABLE_CONNECT_PROTOCOL なし
-fn build_draft07_client_ctrl() -> Vec<u8> {
+fn build_draft07_client_ctrl() -> Bytes {
     let wt = webtransport::Settings::new().webtransport_max_sessions_draft07(vi(1));
     let settings = Settings {
         enable_connect_protocol: None,
@@ -90,7 +91,7 @@ fn build_draft07_client_ctrl() -> Vec<u8> {
 /// draft-14 クライアントの SETTINGS を持つ Connection を作成し、
 /// 制御ストリームデータを返す
 /// ENABLE_CONNECT_PROTOCOL あり
-fn build_draft14_client_ctrl_with_ecp() -> Vec<u8> {
+fn build_draft14_client_ctrl_with_ecp() -> Bytes {
     let wt = webtransport::Settings::new()
         .wt_max_sessions_draft14(vi(1))
         .wt_initial_max_streams_uni(vi(100))
@@ -107,7 +108,7 @@ fn build_draft14_client_ctrl_with_ecp() -> Vec<u8> {
 }
 
 /// draft-14 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL なし)
-fn build_draft14_client_ctrl_without_ecp() -> Vec<u8> {
+fn build_draft14_client_ctrl_without_ecp() -> Bytes {
     let wt = webtransport::Settings::new()
         .wt_max_sessions_draft14(vi(1))
         .wt_initial_max_streams_uni(vi(100))
@@ -126,7 +127,7 @@ fn build_draft14_client_ctrl_without_ecp() -> Vec<u8> {
 }
 
 /// draft-15 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL あり)
-fn build_draft15_client_ctrl_with_ecp() -> Vec<u8> {
+fn build_draft15_client_ctrl_with_ecp() -> Bytes {
     let wt = webtransport::Settings::new().wt_enabled(vi(1));
     let settings = Settings::new()
         .h3_datagram(true)
@@ -138,7 +139,7 @@ fn build_draft15_client_ctrl_with_ecp() -> Vec<u8> {
 }
 
 /// draft-15 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL なし)
-fn build_draft15_client_ctrl_without_ecp() -> Vec<u8> {
+fn build_draft15_client_ctrl_without_ecp() -> Bytes {
     let wt = webtransport::Settings::new().wt_enabled(vi(1));
     let settings = Settings {
         enable_connect_protocol: None,
@@ -1686,7 +1687,7 @@ mod version_selection {
     }
 
     /// クライアントの制御ストリーム (SETTINGS) を取り出す
-    fn take_client_control(client: &mut ClientConnection) -> Vec<u8> {
+    fn take_client_control(client: &mut ClientConnection) -> Bytes {
         client
             .take_stream_data(2)
             .expect("テスト用のクライアント SETTINGS 取得に成功すること")
@@ -1694,7 +1695,7 @@ mod version_selection {
     }
 
     /// サーバーの制御ストリーム (SETTINGS) を取り出す
-    fn take_server_control(server: &mut ServerConnection) -> Vec<u8> {
+    fn take_server_control(server: &mut ServerConnection) -> Bytes {
         server
             .take_stream_data(3)
             .expect("テスト用のサーバー SETTINGS 取得に成功すること")
@@ -1720,7 +1721,7 @@ mod version_selection {
     }
 
     /// 指定した HTTP/3 設定を持つクライアントの制御ストリームを作る
-    fn control_stream_with(settings: Settings) -> Vec<u8> {
+    fn control_stream_with(settings: Settings) -> Bytes {
         let mut client = ClientConnection::new(settings);
         client
             .set_control_stream_id(2)
@@ -2352,7 +2353,7 @@ mod version_selection {
                 Event::WebTransport(WebTransportEvent::Datagram {
                     session_id: 0,
                     payload,
-                }) if payload == b"hello"
+                }) if payload.as_ref() == b"hello"
             )),
             "セッション確立後にバッファした datagram が配送されること: {events:?}"
         );
@@ -2622,7 +2623,7 @@ mod wt_stream_handling {
             events.iter().any(|e| matches!(
                 e,
                 Event::WebTransport(WebTransportEvent::BidiStreamData { stream_id: 8, data })
-                    if data == b"app"
+                    if data.as_ref() == b"app"
             )),
             "クライアント開始 bidi のアプリケーションデータが届くこと: {events:?}"
         );
@@ -2648,7 +2649,7 @@ mod wt_stream_handling {
             events.iter().any(|e| matches!(
                 e,
                 Event::WebTransport(WebTransportEvent::BidiStreamData { stream_id: 1, data })
-                    if data == b"app"
+                    if data.as_ref() == b"app"
             )),
             "サーバー開始 bidi のアプリケーションデータが届くこと: {events:?}"
         );
@@ -2685,7 +2686,7 @@ mod wt_stream_handling {
             events.iter().any(|e| matches!(
                 e,
                 Event::WebTransport(WebTransportEvent::BidiStreamData { stream_id: 1, data })
-                    if data == &payload
+                    if data.as_ref() == payload
             )),
             "0x41 を含む逆方向データがそのまま配送されること: {events:?}"
         );

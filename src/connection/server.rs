@@ -6,6 +6,8 @@ use crate::qpack::Header;
 use crate::settings::Settings;
 use crate::varint::VarInt;
 
+use bytes::Bytes;
+
 use super::{Connection, H3InitData, Role};
 
 /// HTTP/3 サーバー接続
@@ -50,6 +52,19 @@ impl ServerConnection {
     /// QUIC からストリームデータを受信
     pub fn feed_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
         self.inner.feed_stream(stream_id, data, fin)
+    }
+
+    /// QUIC からストリームデータを `Bytes` として受信
+    ///
+    /// リクエスト/レスポンスストリームでは入力をコピーせず保持し、
+    /// フレームペイロードもゼロコピーで取り出す。
+    pub fn feed_stream_bytes(
+        &mut self,
+        stream_id: u64,
+        data: Bytes,
+        fin: bool,
+    ) -> Result<(), Error> {
+        self.inner.feed_stream_bytes(stream_id, data, fin)
     }
 
     /// 受信ボディの累積上限を設定する
@@ -119,7 +134,7 @@ impl ServerConnection {
     /// `(空, fin=true)` が返り、FIN 交付後は `None` を返す (FIN は 1 回だけ交付される)。
     /// 送信方向クローズ (FIN) を QUIC 層へ渡すためにはデータ消費後にもう一度呼び出すこと
     /// (RFC 9114 Section 4.1)。
-    pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
+    pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Bytes, bool)> {
         self.inner.take_stream_data(stream_id)
     }
 
@@ -158,6 +173,15 @@ impl ServerConnection {
     /// 交付される (RFC 9114 Section 4.1)。
     pub fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
         self.inner.send_body(stream_id, data, fin)
+    }
+
+    /// `Bytes` を所有権ごと受け取ってボディを送信
+    ///
+    /// 大きなペイロードでは DATA フレームのヘッダーだけを小さくエンコードし、
+    /// ペイロードの `Bytes` はコピーせず送信バッファへ積む。送信データは
+    /// `take_stream_data` または `get_stream_data` でチャンク単位に取り出す。
+    pub fn send_body_bytes(&mut self, stream_id: u64, data: Bytes, fin: bool) -> Result<(), Error> {
+        self.inner.send_body_bytes(stream_id, data, fin)
     }
 
     /// ピア設定を取得
@@ -222,7 +246,7 @@ impl ServerConnection {
     /// WebTransport データグラムを送信用にエンコードする
     ///
     /// (draft-ietf-webtrans-http3-15 Section 4.5)
-    pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Bytes, Error> {
         self.inner.send_datagram(session_id, payload)
     }
 

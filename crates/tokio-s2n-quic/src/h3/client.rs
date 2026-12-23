@@ -20,7 +20,7 @@ pub struct H3Client {
     /// 接続ハンドル
     handle: s2n_quic::connection::Handle,
     /// QPACK データ送信チャンネル
-    qpack_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    qpack_tx: mpsc::UnboundedSender<(u64, Bytes)>,
     /// QPACK ブロック解除通知
     ///
     /// uni タスクが QPACK エンコーダーストリームの更新を `feed_stream_only` した後に
@@ -61,21 +61,15 @@ impl H3Client {
         };
 
         // 初期データを各ストリームに送信
-        control_send
-            .send(Bytes::from(init_data.control_data))
-            .await?;
-        encoder_send
-            .send(Bytes::from(init_data.encoder_data))
-            .await?;
-        decoder_send
-            .send(Bytes::from(init_data.decoder_data))
-            .await?;
+        control_send.send(init_data.control_data).await?;
+        encoder_send.send(init_data.encoder_data).await?;
+        decoder_send.send(init_data.decoder_data).await?;
 
         let encoder_stream_id = init_data.encoder_stream_id;
         let decoder_stream_id = init_data.decoder_stream_id;
 
         // QPACK データ送信用チャンネル
-        let (qpack_tx, mut qpack_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+        let (qpack_tx, mut qpack_rx) = mpsc::unbounded_channel::<(u64, Bytes)>();
 
         // QPACK ストリーム送信タスク
         // エンコーダーストリームとデコーダーストリームを保持し、
@@ -84,9 +78,9 @@ impl H3Client {
         let qpack_task = tokio::spawn(async move {
             while let Some((stream_id, data)) = qpack_rx.recv().await {
                 let send_result = if stream_id == encoder_stream_id {
-                    encoder_send.send(Bytes::from(data)).await
+                    encoder_send.send(data).await
                 } else if stream_id == decoder_stream_id {
-                    decoder_send.send(Bytes::from(data)).await
+                    decoder_send.send(data).await
                 } else {
                     continue;
                 };
@@ -199,7 +193,9 @@ impl H3Client {
             let mut request_data = Vec::new();
             let mut request_fin = false;
             while let Some((data, fin)) = s.get_stream_data(h3_stream_id) {
-                request_data.extend_from_slice(&data);
+                if !data.is_empty() {
+                    request_data.push(data);
+                }
                 request_fin = fin;
                 if fin {
                     break;
@@ -212,7 +208,9 @@ impl H3Client {
         flush_qpack(&self.state, &self.qpack_tx);
 
         // リクエスト送信
-        send_stream.send(Bytes::from(request_data)).await?;
+        for chunk in request_data {
+            send_stream.send(chunk).await?;
+        }
         // FIN 交付を受領した場合のみ finish() する
         if request_fin {
             send_stream.finish()?;
@@ -339,7 +337,7 @@ impl H3Client {
 /// QPACK ストリームの送信待ちデータをドレインしてチャンネルに送信する
 fn flush_qpack(
     state: &Arc<StdMutex<ClientConnectionState>>,
-    tx: &mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    tx: &mpsc::UnboundedSender<(u64, Bytes)>,
 ) {
     let data = state
         .lock()

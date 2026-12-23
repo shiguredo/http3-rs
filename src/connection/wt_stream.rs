@@ -9,6 +9,8 @@ use crate::event::{Event, WebTransportEvent};
 use crate::varint::VarInt;
 use crate::webtransport::error::ErrorCode as WtErrorCode;
 
+use bytes::Bytes;
+
 use super::wt_types::{AssocOutcome, WT_MAX_PENDING_SESSIONS, WtSession, WtSessionState};
 use super::{Connection, Role};
 
@@ -118,7 +120,7 @@ impl Connection {
     /// (draft-ietf-webtrans-http3-15 Section 4.5)
     ///
     /// セッションが存在しないか Established でない場合はエラーを返す。
-    pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Vec<u8>, Error> {
+    pub fn send_datagram(&self, session_id: u64, payload: &[u8]) -> Result<Bytes, Error> {
         // SETTINGS_H3_DATAGRAM のネゴシエーション確認 (RFC 9297 Section 2.1.1)
         // ローカルとピアの両方が SETTINGS_H3_DATAGRAM=1 を送受信済みでなければならない
         let local_datagram = self.local_settings.h3_datagram == Some(true);
@@ -150,11 +152,12 @@ impl Connection {
         }
 
         // session_id は wt_sessions に登録済み = 既に 4 の倍数として検証済み
-        let datagram = crate::webtransport::Datagram::new(session_id, payload.to_vec())
-            .map_err(|_| Error::ConnectionError(ErrorCode::InternalError))?;
+        let datagram =
+            crate::webtransport::Datagram::new(session_id, Bytes::copy_from_slice(payload))
+                .map_err(|_| Error::ConnectionError(ErrorCode::InternalError))?;
         let mut buf = Vec::new();
         datagram.encode(&mut buf);
-        Ok(buf)
+        Ok(Bytes::from(buf))
     }
 
     /// ローカル開始の WebTransport ストリームを登録する
@@ -413,7 +416,7 @@ impl Connection {
                     self.events
                         .push_back(Event::WebTransport(WebTransportEvent::UniStreamData {
                             stream_id,
-                            data: remaining.to_vec(),
+                            data: Bytes::copy_from_slice(remaining),
                         }));
                 }
                 Ok(())
@@ -484,7 +487,7 @@ impl Connection {
                 self.events
                     .push_back(Event::WebTransport(WebTransportEvent::BidiStreamData {
                         stream_id,
-                        data: data.to_vec(),
+                        data: Bytes::copy_from_slice(data),
                     }));
             }
             if fin {
@@ -770,7 +773,7 @@ impl Connection {
                     self.events
                         .push_back(Event::WebTransport(WebTransportEvent::BidiStreamData {
                             stream_id,
-                            data: payload.to_vec(),
+                            data: Bytes::copy_from_slice(payload),
                         }));
                 }
                 Ok(())
@@ -842,7 +845,7 @@ impl Connection {
             self.events
                 .push_back(Event::WebTransport(WebTransportEvent::UniStreamData {
                     stream_id,
-                    data: data.to_vec(),
+                    data: Bytes::copy_from_slice(data),
                 }));
         }
 

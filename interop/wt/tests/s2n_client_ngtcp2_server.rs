@@ -615,7 +615,7 @@ async fn test_multiple_bidi_streams() {
                         received_for_server
                             .lock()
                             .expect("test must succeed")
-                            .push(data.clone());
+                            .push(data.to_vec());
                     }
                     _ => {}
                 }

@@ -5,6 +5,10 @@
 mod control;
 pub mod request;
 
+use std::collections::VecDeque;
+
+use bytes::{Bytes, BytesMut};
+
 pub(crate) use control::{ControlStreamRecv, ControlStreamSend};
 pub use request::RequestStream;
 
@@ -154,9 +158,9 @@ impl StreamState {
 /// 送信バッファ
 #[derive(Debug, Default)]
 pub struct SendBuffer {
-    /// バッファデータ
-    data: Vec<u8>,
-    /// 消費済みオフセット
+    /// 送信待ちのチャンク
+    chunks: VecDeque<Bytes>,
+    /// 先頭チャンクの消費済みオフセット
     consumed: usize,
     /// FIN フラグ
     fin: bool,
@@ -170,9 +174,25 @@ impl SendBuffer {
         Self::default()
     }
 
-    /// データを追加
+    /// 送信データを追加
+    ///
+    /// スライスを `Bytes` にコピーしてチャンクとして積む。所有権付きの
+    /// `Bytes` がある場合は [`Self::push_bytes`] を使う。
     pub fn push(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if data.is_empty() {
+            return;
+        }
+        self.chunks.push_back(Bytes::copy_from_slice(data));
+    }
+
+    /// 所有権付きの `Bytes` を送信データとして追加
+    ///
+    /// ペイロードのコピーは発生しない。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        self.chunks.push_back(data);
     }
 
     /// FIN を設定
@@ -185,17 +205,50 @@ impl SendBuffer {
         self.fin
     }
 
-    /// 送信可能なデータを取得
+    /// 送信可能な先頭チャンクのデータを取得
+    ///
+    /// 送信待ちのチャンクが無い場合は空スライスを返す。
     pub fn peek(&self) -> &[u8] {
-        &self.data[self.consumed..]
+        self.chunks
+            .front()
+            .map_or(&[], |chunk| &chunk[self.consumed..])
     }
 
-    /// データを消費
+    /// 先頭チャンクから指定バイト数を消費
+    ///
+    /// チャンクを使い切った場合は次のチャンクへ進む。
     pub fn consume(&mut self, len: usize) {
-        self.consumed += len;
-        if self.consumed >= self.data.len() / 2 {
-            self.data.drain(..self.consumed);
-            self.consumed = 0;
+        let mut remaining = len;
+        while remaining > 0 {
+            let Some(front) = self.chunks.front() else {
+                break;
+            };
+            let available = front.len().saturating_sub(self.consumed);
+            if remaining < available {
+                self.consumed += remaining;
+                remaining = 0;
+            } else {
+                remaining -= available;
+                self.chunks.pop_front();
+                self.consumed = 0;
+            }
+        }
+        debug_assert_eq!(remaining, 0, "consume length exceeds pending data");
+    }
+
+    /// 送信待ちの先頭チャンクを `Bytes` として取り出す
+    ///
+    /// 消費済みの先頭部分はコピーせずスライスで切り落とす。送信待ちの
+    /// チャンクが複数ある場合、残りのチャンクは次の呼び出しで取り出す。
+    pub fn take(&mut self) -> Bytes {
+        let Some(chunk) = self.chunks.pop_front() else {
+            return Bytes::new();
+        };
+        let consumed = std::mem::replace(&mut self.consumed, 0);
+        if consumed == 0 {
+            chunk
+        } else {
+            chunk.slice(consumed..)
         }
     }
 
@@ -205,23 +258,23 @@ impl SendBuffer {
     /// 状態になった場合に使用する。破棄後は `is_data_consumed` が true になるため、
     /// 両方向クローズ後に `Connection::remove_stream_if_done` で除去される。
     pub fn discard(&mut self) {
-        self.data.clear();
+        self.chunks.clear();
         self.consumed = 0;
         self.fin = false;
         self.fin_sent = false;
     }
 
-    /// 送信待ちデータがあるか (FIN-only も含む)
+    /// 送信待ちのチャンクがあるか (FIN-only も含む)
     pub fn has_pending(&self) -> bool {
-        self.consumed < self.data.len() || (self.fin && !self.fin_sent)
+        !self.chunks.is_empty() || (self.fin && !self.fin_sent)
     }
 
-    /// データが全て消費済みかどうか
+    /// 送信待ちのチャンクが全て消費済みかどうか
     ///
     /// `has_pending` と違い FIN を含まないデータ専用の判定であり、
     /// 「FIN 設定済み && データ全消費済み && 未交付」の FIN 交付条件に使う。
     pub fn is_data_consumed(&self) -> bool {
-        self.consumed >= self.data.len()
+        self.chunks.is_empty()
     }
 
     /// FIN を引き渡し済みとしてマークする
@@ -234,9 +287,9 @@ impl SendBuffer {
         self.fin_sent
     }
 
-    /// すべてのデータが送信済みで FIN も送信済みか
+    /// すべてのチャンクが送信済みで FIN も送信済みか
     pub fn is_complete(&self) -> bool {
-        self.consumed >= self.data.len() && self.fin && self.fin_sent
+        self.chunks.is_empty() && self.fin && self.fin_sent
     }
 }
 
@@ -244,9 +297,7 @@ impl SendBuffer {
 #[derive(Debug, Default)]
 pub struct RecvBuffer {
     /// バッファデータ
-    data: Vec<u8>,
-    /// 消費済みオフセット
-    consumed: usize,
+    data: Bytes,
     /// FIN 受信済み
     fin: bool,
 }
@@ -257,9 +308,39 @@ impl RecvBuffer {
         Self::default()
     }
 
-    /// データを追加
+    /// 借用スライスのデータを追加
+    ///
+    /// 入力が `&[u8]` の経路は所有権を受け取れないため、受信バッファが空でも
+    /// ゼロコピーの fast-path は使わず、`BytesMut` へコピーして保持する。
     pub fn push(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if data.is_empty() {
+            return;
+        }
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&self.data);
+        buf.extend_from_slice(data);
+        self.data = buf.freeze();
+    }
+
+    /// 所有権付きの `Bytes` を追加
+    ///
+    /// バッファが空ならコピーせずに保持する。未処理データが残っている場合だけ
+    /// 連結するため、フレーム境界と受信チャンクが一致する通常経路ではコピーが
+    /// 発生しない。
+    pub fn push_bytes(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        if self.data.is_empty() {
+            self.data = data;
+            return;
+        }
+        // 入力由来の長さで事前確保しない。受信バッファの上限は呼び出し側が
+        // 追記前に検査する。
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&self.data);
+        buf.extend_from_slice(&data);
+        self.data = buf.freeze();
     }
 
     /// FIN を受信
@@ -274,26 +355,33 @@ impl RecvBuffer {
 
     /// 読み取り可能なデータを取得
     pub fn peek(&self) -> &[u8] {
-        &self.data[self.consumed..]
+        &self.data
+    }
+
+    /// 読み取り可能なデータを `Bytes` として取得
+    ///
+    /// フレームデコーダーがペイロードをコピーせずスライスするために使用する。
+    pub fn peek_bytes(&self) -> &Bytes {
+        &self.data
     }
 
     /// 未消費の受信データのバイト数を取得
     pub fn pending_len(&self) -> usize {
-        self.data.len() - self.consumed
+        self.data.len()
     }
 
     /// データを消費
     pub fn consume(&mut self, len: usize) {
-        self.consumed += len;
-        if self.consumed >= self.data.len() / 2 {
-            self.data.drain(..self.consumed);
-            self.consumed = 0;
+        if len >= self.data.len() {
+            self.data = Bytes::new();
+        } else {
+            self.data = self.data.slice(len..);
         }
     }
 
     /// 読み取り可能なデータがあるか
     pub fn has_data(&self) -> bool {
-        self.consumed < self.data.len()
+        !self.data.is_empty()
     }
 
     /// すべてのデータを読み取り済みで FIN も受信済みか

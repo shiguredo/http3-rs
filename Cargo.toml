@@ -31,7 +31,33 @@ rust-version = "1.95"
 # 本ライブラリ (workspace ルートを参照)
 shiguredo_http3 = { path = "." }
 
+[[bench]]
+harness = false
+name = "qpack_bench"
+
+[[bench]]
+harness = false
+name = "stream_send"
+
+[[bench]]
+harness = false
+name = "stream_receive"
+
+[[bench]]
+harness = false
+name = "stream_take"
+
+[[bench]]
+harness = false
+name = "header"
+
 [dependencies]
+# ペイロードの共有とゼロコピー分割に使用する
+bytes = { version = "1.12", default-features = false }
+
+[dev-dependencies]
+# QPACK ベンチマークの計測に使用する
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [features]
 

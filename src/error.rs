@@ -31,7 +31,7 @@ pub enum ErrorCode {
     FrameError = 0x106,
     /// 過剰な負荷 (0x107)
     ///
-    /// 受信したエラーコードの `from_code` 変換網羅性のため維持する (本実装では生成しない)。
+    /// 受信バッファの上限を超えた場合などに使用する。
     ExcessiveLoad = 0x107,
     /// ID エラー (0x108)
     IdError = 0x108,

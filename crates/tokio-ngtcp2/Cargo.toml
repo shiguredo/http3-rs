@@ -9,6 +9,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+# Bytes を所有権付きで HTTP/3 と受け渡しするため
+bytes = "1.12"
 # HTTP/3 / WebTransport の状態機械 (Sans I/O)
 shiguredo_http3.workspace = true
 # QUIC トランスポート (crates.io の shiguredo_ngtcp2 系)

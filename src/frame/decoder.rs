@@ -5,6 +5,8 @@ use crate::qpack::DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE;
 use crate::settings::Setting;
 use crate::varint::{self, VarInt};
 
+use bytes::Bytes;
+
 use super::{
     DataPayload, Frame, FrameType, GoawayPayload, HeadersPayload, SettingsPayload, UnknownFrame,
 };
@@ -142,6 +144,32 @@ pub fn decode_frame_with_limit(
     buf: &[u8],
     max_encoded_field_section_size: usize,
 ) -> Result<(Frame, usize), FrameDecodeError> {
+    decode_frame_with_payload(buf, max_encoded_field_section_size, Bytes::copy_from_slice)
+}
+
+/// `Bytes` からフレームをデコードし、ペイロードをゼロコピーで取り出す
+///
+/// 入力の `Bytes` が所有するバッファを共有するため、DATA / HEADERS / 未知
+/// フレームのペイロードをコピーせずに返す。フレーム境界が受信バッファの
+/// チャンク境界と一致する場合にコピーを避けられる。
+pub(crate) fn decode_frame_bytes(
+    buf: &Bytes,
+    max_encoded_field_section_size: usize,
+) -> Result<(Frame, usize), FrameDecodeError> {
+    decode_frame_with_payload(buf, max_encoded_field_section_size, |payload| {
+        buf.slice_ref(payload)
+    })
+}
+
+/// ペイロードの `Bytes` 化方法を差し替えてフレームをデコードする
+fn decode_frame_with_payload<F>(
+    buf: &[u8],
+    max_encoded_field_section_size: usize,
+    to_bytes: F,
+) -> Result<(Frame, usize), FrameDecodeError>
+where
+    F: Fn(&[u8]) -> Bytes,
+{
     let header = decode_frame_header(buf)?;
 
     // 32bit プラットフォームで payload_len が usize を超える場合は InvalidLength
@@ -163,8 +191,8 @@ pub fn decode_frame_with_limit(
     }
 
     let frame = match FrameType::from_type(frame_type_u64) {
-        Some(FrameType::Data) => Frame::Data(DataPayload::new(payload.to_vec())),
-        Some(FrameType::Headers) => Frame::Headers(HeadersPayload::new(payload.to_vec())),
+        Some(FrameType::Data) => Frame::Data(DataPayload::new(to_bytes(payload))),
+        Some(FrameType::Headers) => Frame::Headers(HeadersPayload::new(to_bytes(payload))),
         Some(FrameType::Settings) => decode_settings_frame(payload)?,
         Some(FrameType::Goaway) => decode_goaway_frame(payload)?,
         Some(FrameType::MaxPushId) => decode_max_push_id_frame(payload)?,
@@ -184,7 +212,7 @@ pub fn decode_frame_with_limit(
             ));
         }
         None => Frame::Unknown(
-            UnknownFrame::new(header.frame_type(), payload.to_vec())
+            UnknownFrame::new(header.frame_type(), to_bytes(payload))
                 .expect("None arm receives only unknown non-HTTP/2 frame types"),
         ),
     };

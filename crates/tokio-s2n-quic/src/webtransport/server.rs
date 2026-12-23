@@ -3,7 +3,6 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use bytes::Bytes;
 use s2n_quic::connection::BidirectionalStreamAcceptor;
 use shiguredo_http3::webtransport::Capsule;
 use shiguredo_http3::webtransport::error::ErrorCode as WtErrorCode;
@@ -146,19 +145,13 @@ impl WtSessionRequest {
 
         // 各ストリームの初期化データを送信
         if !init_data.control_data.is_empty() {
-            control_send
-                .send(Bytes::from(init_data.control_data))
-                .await?;
+            control_send.send(init_data.control_data).await?;
         }
         if !init_data.encoder_data.is_empty() {
-            encoder_send
-                .send(Bytes::from(init_data.encoder_data))
-                .await?;
+            encoder_send.send(init_data.encoder_data).await?;
         }
         if !init_data.decoder_data.is_empty() {
-            decoder_send
-                .send(Bytes::from(init_data.decoder_data))
-                .await?;
+            decoder_send.send(init_data.decoder_data).await?;
         }
 
         let (handle, stream_acceptor) = connection.split();
@@ -414,7 +407,9 @@ impl WtSessionRequest {
             let mut buf = Vec::new();
             let mut fin = false;
             while let Some((chunk, f)) = s.get_stream_data(self.stream_id) {
-                buf.extend_from_slice(&chunk);
+                if !chunk.is_empty() {
+                    buf.push(chunk);
+                }
                 fin = f;
                 if fin {
                     break;
@@ -425,10 +420,12 @@ impl WtSessionRequest {
 
         // レスポンスを送信
         let mut send_stream = self.send_stream;
-        send_stream
-            .send(Bytes::from(data))
-            .await
-            .map_err(crate::Error::transport)?;
+        for chunk in data {
+            send_stream
+                .send(chunk)
+                .await
+                .map_err(crate::Error::transport)?;
+        }
 
         // FIN 交付を受領した場合のみ finish() する
         if fin {
@@ -584,7 +581,9 @@ async fn send_reject_response(
         let mut buf = Vec::new();
         let mut fin = false;
         while let Some((chunk, f)) = s.get_stream_data(stream_id) {
-            buf.extend_from_slice(&chunk);
+            if !chunk.is_empty() {
+                buf.push(chunk);
+            }
             fin = f;
             if fin {
                 break;
@@ -593,10 +592,12 @@ async fn send_reject_response(
         (buf, fin)
     };
 
-    send_stream
-        .send(Bytes::from(data))
-        .await
-        .map_err(crate::Error::transport)?;
+    for chunk in data {
+        send_stream
+            .send(chunk)
+            .await
+            .map_err(crate::Error::transport)?;
+    }
 
     if fin {
         send_stream.finish().map_err(crate::Error::transport)?;
