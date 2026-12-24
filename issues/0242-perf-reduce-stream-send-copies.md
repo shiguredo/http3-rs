@@ -1,7 +1,7 @@
 # 送信バッファのチャンクキュー化と所有権 API で送信経路のコピーを削減する
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-24
 - Branch: feature/change-reduce-stream-send-copies
 - Polished: 2026-12-23
 
@@ -45,3 +45,20 @@ Bytes 化の採用可否を決める前に、Bytes 化の検討で得られた�
 - criterion の `stream_take` / `stream_send` で変更前後を計測する。`take_stream_data` は同じ ID の変更前後、`send_body_vec` は `send_body` (スライス) との比較で改善し、悪化した経路がないこと。確保回数・確保バイト数も減っていること。結果を解決方法に記載する。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功する。
 - `interop_h3` / `interop_wt` の既存のリンク問題を除き、アダプタのテストが成功する。
+
+## 解決方法
+
+- `SendBuffer` を `VecDeque<Vec<u8>>` のチャンクキューに変更し、`push_vec`・`take` を追加した。`take` は先頭チャンクの消費済みオフセットが 0 ならコピーせず所有権で返し、部分消費が残っている場合だけ残りを `Vec` に詰めるコピーが 1 回発生する。`consume` は先頭チャンクを超える長さも後続チャンクへ消費する。境界と部分消費の単体テスト、チャンク境界をモデル化した PBT を追加した。
+- `RequestStream::take_send_data`、`ControlStreamSend::take_data`、`EncoderStream::take_data`、`DecoderStream::take_data` を追加し、`Connection::take_stream_data` は 4 経路すべてでコピーせず所有権で返すようにした。`get_stream_data` の返却単位はリクエスト / 制御ストリームでは先頭チャンク、QPACK エンコーダー / デコーダーストリームでは保留中の全データとなり、`README.md` と rustdoc に明記した。
+- `RequestStream::send_body` と `send_encoded_headers` は、4 KiB 以下のペイロードをフレームヘッダーと 1 チャンクにまとめ、4 KiB を超える場合はヘッダーとペイロードを別チャンクに積むようにして `encode_frame` による全体コピーを避けた。`send_body_vec(Vec<u8>)` を `RequestStream`、`Connection`、`ClientConnection`、`ServerConnection` に追加し、ペイロードをコピーせずに積めるようにした。4 KiB 以下でもヘッダーと別チャンクにし、空のボディでは DATA フレームを積まない。
+- s2n-quic アダプタは共通ヘルパー `send_stream_chunks` で送信バッファのチャンクを 1 つずつ送信し、H3 クライアントのリクエスト、H3 サーバーのレスポンス、WebTransport の CONNECT リクエスト、受理応答、拒否応答をチャンク送信に統一した。送信または FIN 確定の失敗時と、`.await` 中のキャンセル時は `SendStreamGuard` が `H3_INTERNAL_ERROR` の RESET_STREAM を送り、`discard_stream` で H3 層の未送信データを破棄する。ピアの STOP_SENDING 直後は s2n-quic の transport が STOP_SENDING のエラーコードで RESET_STREAM を送るため、アダプタ自身のリセットは効かないが、キャンセル時や transport が自動リセットしない送信失敗では有効になる。ヘルパー直接呼び出しとキャンセル経路の実 QUIC 単体テストで、ピアが `H3_INTERNAL_ERROR` を受け取ることと破棄処理が呼ばれることを確認した。
+- ngtcp2 アダプタは `send_body_vec` を使い、ボディの所有権をそのまま渡すようにした。`init_h3_streams` は制御ストリームなどに複数チャンクが積まれていても全チャンクを連結して返すよう `take_all_stream_data` で取り出すようにし、GOAWAY を積んだ場合のテストを追加した。
+- 既存テスト・examples・doc・README をチャンク返却に合わせて更新し、`tests/helpers/stream_data.rs` に `take_all_stream_data` を追加した。`get_stream_data` + `consume_stream_data` の 2 段階 API と `take_stream_data` の両方について、DATA フレームのペイロードが送信ボディと一致する PBT を追加した。
+- criterion の `stream_take` / `stream_send` ベンチを追加し、カウントアロケータで確保回数と確保バイト数を計測した。いずれも 16 KiB ボディのリクエストを FIN 交付まで取得する操作を 1 回として計測しており、issue 0241 の単発 `take_stream_data` 呼び出しの数値とは計測単位が異なる。変更前は develop (5615ba6) で計測した。
+  - `stream_take/take_stream_data`: 985 ns〜1.31 µs、確保 1 回 / 16406 バイト → 411.93〜463.33 ns (中央値 439.50 ns)、確保 0 回 / 0 バイト
+  - `stream_send/send_body` (16 KiB を `send_body` して全チャンク取得): 1.26〜1.42 µs、確保 4 回 / 65585 バイト → 1.05〜1.13 µs (中央値 1.0963 µs)、確保 2 回 / 16389 バイト
+  - `stream_send/send_body_vec` (16 KiB を `send_body_vec` して全チャンク取得): 470.01〜502.41 ns (中央値 487.53 ns)、確保 1 回 / 5 バイト
+- E2E テストに、`H3Client` が 16 KiB のリクエストボディを送信して `H3Server` が受け取ること、同じ接続で 2 件目のリクエストを送れること、`H3Request::send_response` が 4 KiB を超えるレスポンスを送ることを追加した。STOP_SENDING を受けたレスポンス送信がエラーを返すことも確認した。
+- `review-diff-code` を 3 周実行し、致命的・重大の指摘が 0 件になった。指摘に合わせて、`init_h3_streams` の全チャンク取得、送信失敗・キャンセル時の RESET_STREAM と破棄処理、PBT のチャンク境界モデル、テストの `.expect` 日本語化、`README.md` と doc の表現統一を行った。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
+- 検証コマンド: `cargo fmt --all -- --check`、`cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功。`cargo check -p interop_h3 --tests` と `cargo check -p interop_wt --tests` も成功した。
