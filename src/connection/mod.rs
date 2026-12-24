@@ -668,6 +668,21 @@ impl Connection {
         data
     }
 
+    /// FIN 交付時の共通後処理
+    ///
+    /// WebTransport CONNECT ストリームのローカル側 FIN 交付時はセッションを終了し
+    /// (draft-ietf-webtrans-http3-16 Section 6: CONNECT ストリームのクローズは
+    /// どちら側でもセッション終了を意味する)、FIN 交付時点で除去条件を満たす
+    /// ストリームを除去する。`get_stream_data` を直接使う呼び出し側が FIN 交付後に
+    /// `consume_stream_data` を呼ばない場合でもストリームを解放するため、
+    /// `get_stream_data` と `take_stream_data` の両方から呼ぶ。
+    fn finish_fin_delivery(&mut self, stream_id: u64) {
+        if self.wt_sessions.contains_key(&stream_id) {
+            self.terminate_wt_session(stream_id);
+        }
+        self.remove_stream_if_done(stream_id);
+    }
+
     /// ストリームが終了条件を満たした場合に `streams` から除去する
     ///
     /// 除去条件は次の 3 つ (RFC 9114 Section 4.1 / 4.1.1):
@@ -678,7 +693,9 @@ impl Connection {
     /// - セッション終了済み (tombstone) の CONNECT ストリーム。CONNECT ストリームは
     ///   セッション中 FIN を送らず受信側も open のままのため、両方向クローズに
     ///   到達しないケースがあり、セッション終了を除去トリガにする
-    ///   (RFC 9114 Section 4.4 / draft-ietf-webtrans-http3-16 Section 6)
+    ///   (RFC 9114 Section 4.4 / draft-ietf-webtrans-http3-16 Section 6)。
+    ///   ただし応答の未送信チャンクや未交付 FIN が残っている間は、応答を欠落
+    ///   させないため除去しない
     ///
     /// StreamEnd (受信側 FIN) だけでは除去しない。STOP_SENDING も受信方向が
     /// open のままなら除去しない (サーバーが応答を送る必要があるため)。
@@ -688,7 +705,11 @@ impl Connection {
             s.state() == StreamState::Reset
                 || (s.state() == StreamState::Closed && s.is_send_complete())
         });
-        if done || self.closed_wt_sessions.contains(&stream_id) {
+        let has_pending_send = self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|s| s.has_pending_send());
+        if done || (self.closed_wt_sessions.contains(&stream_id) && !has_pending_send) {
             // 除去するストリームの QPACK ブロック状態を解放する。ブロック中の
             // ヘッダーは二度とデコードされないため、ricnt エントリを残すと
             // 上限チェックにカウントされ続ける。
@@ -2097,7 +2118,7 @@ impl Connection {
     /// FIN は送信方向クローズ (RFC 9114 Section 4.1) の実現手段として
     /// 交付と同時に送信済みとして確定し、以降は取得できない (FIN は 1 回だけ交付される)。
     pub fn get_stream_data(&mut self, stream_id: u64) -> Option<(&[u8], bool)> {
-        // WT CONNECT ストリームの FIN 交付前チェック
+        // FIN 交付前チェック (WT セッション終了と FIN 交付後のストリーム除去を含む)
         // (制御ストリームの borrow より先に行う)
         let fin_pending = self.streams.get_mut(&stream_id).is_some_and(|s| {
             if s.has_fin_pending() {
@@ -2108,12 +2129,7 @@ impl Connection {
             }
         });
         if fin_pending {
-            // WT CONNECT ストリームのローカル側 FIN 交付時はセッションを終了する
-            // (draft-ietf-webtrans-http3-16 Section 6:
-            //  CONNECT ストリームのクローズはどちら側でもセッション終了を意味する)
-            if self.wt_sessions.contains_key(&stream_id) {
-                self.terminate_wt_session(stream_id);
-            }
+            self.finish_fin_delivery(stream_id);
             // fin=true はデータ全消費後にのみ交付されるためデータは必ず空
             return Some((&[], true));
         }
@@ -2169,8 +2185,8 @@ impl Connection {
     /// 送信方向クローズ (FIN) を QUIC 層へ渡すためにはデータ消費後にもう一度呼び出すこと
     /// (RFC 9114 Section 4.1)。
     pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
-        // WT CONNECT ストリームの FIN 交付前チェックとリクエストストリームの
-        // 先頭チャンク取得を 1 回の lookup で行う
+        // FIN 交付前チェックとリクエストストリームの先頭チャンク取得を
+        // 1 回の lookup で行う
         let mut fin_pending = false;
         let request_data = match self.streams.get_mut(&stream_id) {
             Some(stream) if stream.has_fin_pending() => {
@@ -2182,13 +2198,7 @@ impl Connection {
             None => Vec::new(),
         };
         if fin_pending {
-            // WT CONNECT ストリームのローカル側 FIN 交付時はセッションを終了する
-            // (draft-ietf-webtrans-http3-16 Section 6:
-            //  CONNECT ストリームのクローズはどちら側でもセッション終了を意味する)
-            if self.wt_sessions.contains_key(&stream_id) {
-                self.terminate_wt_session(stream_id);
-            }
-            self.remove_stream_if_done(stream_id);
+            self.finish_fin_delivery(stream_id);
             return Some((Vec::new(), true));
         }
 
@@ -4228,6 +4238,187 @@ mod tests {
             owned.as_ptr(),
             ptr,
             "部分消費がない場合はコピーせず所有権を返すこと: {stream_id}"
+        );
+    }
+
+    /// サーバー制御ストリームの SETTINGS をクライアントへ受信させた接続ペアを作成する
+    fn setup_plain_pair() -> (Connection, Connection) {
+        let mut client = Connection::client(Settings::default());
+        client
+            .set_control_stream_id(2)
+            .expect("テスト用の制御ストリーム設定に成功すること");
+        let mut server = Connection::server(Settings::default());
+        server
+            .set_control_stream_id(3)
+            .expect("テスト用の制御ストリーム設定に成功すること");
+
+        // サーバー制御ストリームの SETTINGS をクライアントへ feed する
+        let server_control = server.take_all_stream_data(3);
+        client
+            .feed_stream(3, &server_control, false)
+            .expect("サーバー SETTINGS の受信に成功すること");
+        let _ = client
+            .drain_events()
+            .expect("クライアントのイベント取得に成功すること");
+        (client, server)
+    }
+
+    #[test]
+    fn test_get_stream_data_fin_removes_closed_stream() {
+        // サーバーがリクエスト FIN を受信し、FIN 付きレスポンスを送信した後、
+        // get_stream_data で FIN を交付した直後にストリームが除去されること
+        let (mut client, mut server) = setup_plain_pair();
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, true)
+            .expect("FIN 付きリクエストを送信できること");
+
+        // クライアントのリクエストデータを FIN 交付まで取り出す
+        let mut request_data = Vec::new();
+        loop {
+            let (data, fin) = client
+                .get_stream_data(stream_id)
+                .expect("リクエストデータを取得できること");
+            let len = data.len();
+            request_data.extend_from_slice(data);
+            client.consume_stream_data(stream_id, len);
+            if fin {
+                break;
+            }
+        }
+
+        server
+            .feed_stream(stream_id, &request_data, true)
+            .expect("FIN 付きリクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+        let response =
+            vec![Header::new(b":status", b"200").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, true)
+            .expect("FIN 付きレスポンスを送信できること");
+
+        // get_stream_data + consume_stream_data で FIN 交付まで取り出す
+        loop {
+            let (data, fin) = server
+                .get_stream_data(stream_id)
+                .expect("レスポンスデータを取得できること");
+            if fin {
+                break;
+            }
+            let len = data.len();
+            server.consume_stream_data(stream_id, len);
+        }
+
+        assert!(
+            !server.streams.contains_key(&stream_id),
+            "get_stream_data の FIN 交付直後にストリームが除去されること"
+        );
+    }
+
+    #[test]
+    fn test_get_stream_data_fin_keeps_one_sided_closed_stream() {
+        // ピアの送信方向が開いたまま (片側クローズ) のストリームは、
+        // get_stream_data が FIN を交付しても残ること
+        let (mut client, mut server) = setup_plain_pair();
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("FIN なしのリクエストを送信できること");
+        let (request_data, _fin) = client
+            .take_stream_data(stream_id)
+            .expect("リクエストヘッダーを取得できること");
+        server
+            .feed_stream(stream_id, &request_data, false)
+            .expect("FIN なしのリクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+
+        let response =
+            vec![Header::new(b":status", b"200").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, true)
+            .expect("FIN 付きレスポンスを送信できること");
+        loop {
+            let (data, fin) = server
+                .get_stream_data(stream_id)
+                .expect("レスポンスデータを取得できること");
+            if fin {
+                break;
+            }
+            let len = data.len();
+            server.consume_stream_data(stream_id, len);
+        }
+
+        assert!(
+            server.streams.contains_key(&stream_id),
+            "片側クローズのストリームは FIN 交付後も残ること"
+        );
+        assert!(
+            server.get_stream_data(stream_id).is_none(),
+            "FIN 交付後の get_stream_data が None を返すこと"
+        );
+    }
+
+    #[test]
+    fn test_take_stream_data_fin_removes_closed_stream() {
+        // take_stream_data の FIN 交付経路でも、除去条件を満たすストリームが
+        // 除去されること
+        let (mut client, mut server) = setup_plain_pair();
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, true)
+            .expect("FIN 付きリクエストを送信できること");
+        let mut request_data = Vec::new();
+        loop {
+            let (data, fin) = client
+                .take_stream_data(stream_id)
+                .expect("リクエストデータを取得できること");
+            request_data.extend_from_slice(&data);
+            if fin {
+                break;
+            }
+        }
+        server
+            .feed_stream(stream_id, &request_data, true)
+            .expect("FIN 付きリクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+        let response =
+            vec![Header::new(b":status", b"200").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, true)
+            .expect("FIN 付きレスポンスを送信できること");
+
+        loop {
+            let (_data, fin) = server
+                .take_stream_data(stream_id)
+                .expect("レスポンスデータを取得できること");
+            if fin {
+                break;
+            }
+        }
+        assert!(
+            !server.streams.contains_key(&stream_id),
+            "take_stream_data の FIN 交付直後にストリームが除去されること"
         );
     }
 
@@ -6274,6 +6465,51 @@ mod tests {
     }
 
     #[test]
+    fn test_wt_session_terminated_on_local_fin_via_get_stream_data() {
+        // ローカル側の FIN 交付を get_stream_data で行うと、WebTransport
+        // セッションが終了し、tombstone と FIN 交付で CONNECT ストリームが除去される
+        let (mut client, mut server) = setup_wt_pair();
+        let stream_id = establish_wt_session(&mut client, &mut server);
+        assert!(
+            client.wt_sessions.contains_key(&stream_id),
+            "ハンドシェイク後はセッションが確立していること"
+        );
+
+        client
+            .send_body_vec(stream_id, Vec::new(), true)
+            .expect("CONNECT ストリームのローカル側を FIN にできること");
+        let (fin_data, fin) = client
+            .get_stream_data(stream_id)
+            .expect("FIN を交付できること");
+        assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+        assert!(fin, "FIN が交付されること");
+
+        assert!(
+            !client.wt_sessions.contains_key(&stream_id),
+            "ローカル側 FIN の交付でセッションが終了すること"
+        );
+        assert!(
+            client.closed_wt_sessions.contains(&stream_id),
+            "終了済みセッション ID が tombstone に記録されること"
+        );
+        assert!(
+            !client.streams.contains_key(&stream_id),
+            "get_stream_data の FIN 交付直後に CONNECT ストリームが除去されること"
+        );
+        let events = client
+            .drain_events()
+            .expect("クライアントのイベントを取得できること");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::WebTransport(WebTransportEvent::SessionClosed { session_id: sid, .. })
+                    if *sid == stream_id
+            )),
+            "WebTransportEvent::SessionClosed が発火すること: {events:?}"
+        );
+    }
+
+    #[test]
     fn test_tombstoned_wt_connect_stream_keeps_all_chunks_until_fin() {
         // 非 2xx 応答で tombstone になった WebTransport CONNECT ストリームでも、
         // 応答 HEADERS とボディが複数チャンクに分かれる場合、FIN 交付まで
@@ -6334,6 +6570,76 @@ mod tests {
             if fin {
                 break;
             }
+        }
+        assert!(
+            chunks >= 3,
+            "応答 HEADERS、DATA ヘッダー、ペイロードが複数チャンクで返ること (chunks={chunks})"
+        );
+        assert!(
+            collected.ends_with(&body),
+            "ボディが欠落せずに末尾へ含まれること"
+        );
+        assert!(
+            !server.streams.contains_key(&stream_id),
+            "FIN 交付後にストリームが除去されること"
+        );
+    }
+
+    #[test]
+    fn test_tombstoned_wt_connect_stream_get_and_consume_keeps_all_chunks() {
+        // 非 2xx 応答で tombstone になった WebTransport CONNECT ストリームでも、
+        // get_stream_data + consume_stream_data で FIN 交付まで全チャンクを失わない
+        let (mut client, mut server) = setup_wt_pair();
+        let headers = vec![
+            Header::new(b":method", b"CONNECT").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":protocol", b"webtransport-h3")
+                .expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/wt").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("CONNECT リクエストを送信できること");
+        let mut request_data = Vec::new();
+        while let Some((chunk, _)) = client.take_stream_data(stream_id) {
+            request_data.extend_from_slice(&chunk);
+        }
+        server
+            .feed_stream(stream_id, &request_data, false)
+            .expect("CONNECT リクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+
+        // 非 2xx 応答を fin=false で送り、Pending セッションを tombstone にする
+        let response =
+            vec![Header::new(b":status", b"404").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, false)
+            .expect("404 レスポンスを送信できること");
+        assert!(
+            server.closed_wt_sessions.contains(&stream_id),
+            "非 2xx 応答で Pending セッションが終了すること"
+        );
+        let body = vec![0x5Au8; 8 * 1024];
+        server
+            .send_body_vec(stream_id, body.clone(), true)
+            .expect("ボディを所有権ごと送信できること");
+
+        let mut collected = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let (chunk, fin) = server
+                .get_stream_data(stream_id)
+                .expect("残りのチャンクを取得できること");
+            if fin {
+                break;
+            }
+            let len = chunk.len();
+            collected.extend_from_slice(chunk);
+            chunks += 1;
+            server.consume_stream_data(stream_id, len);
         }
         assert!(
             chunks >= 3,
