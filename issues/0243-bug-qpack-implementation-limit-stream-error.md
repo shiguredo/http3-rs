@@ -1,7 +1,7 @@
 # request stream の QPACK 実装上限超過をストリームエラーにする
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-24
 - Branch: feature/fix-qpack-implementation-limit-stream-error
 - Polished: 2026-12-23
 
@@ -40,3 +40,20 @@ RFC 9204 Section 7.4 は、request stream で実装が扱えない大きさの�
 - QPACK ブロック中の保持データ上限の挙動は変更しない。この上限に関する doc / コメントから RFC 9204 Section 7.4 の誤った引用を除き、リソース上限であることを明記する。
 - 既存テストの期待値を更新し、上記の接続維持と retry 経路のテストを追加する。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功する。
+
+## 解決方法
+
+- `RequestStream::process_raw` の `FrameDecodeError::EncodedFieldSectionTooLarge` と、`Connection::decode_qpack_field_section` の `QpackError::EncodedFieldSectionTooLarge` / `QpackError::StringTooLong` を `Error::StreamError(ErrorCode::QpackDecompressionFailed)` に変更した。`feed_stream` 経路では呼び出し側が渡したストリームの `Error::StreamError` として返り、接続は閉じない。
+- `retry_blocked_streams` 経路では、デコードがストリームエラーを返した場合に対象ストリームの QPACK ブロック状態 (`qpack_blocked` / `blocked_by_ricnt` / `qpack_blocked_header`) を解除してから `Error::StreamErrorWithId` を返すようにした。未処理の解除可能ストリームは `blocked_by_ricnt` に残り、次の `poll_event` / `drain_events` で処理を継続する。接続エラーは従来どおり即座に返し、`Connection` のエラー状態として記録する。
+- 不正な参照、削除済みエントリや Required Insert Count 以上の参照、不正な Required Insert Count、その他の `QpackError` は `QPACK_DECOMPRESSION_FAILED` の接続エラーのままにした。エンコーダーストリーム / デコーダーストリームの上限超過も接続エラーのままである (RFC 9204 Section 7.4)。
+- HEADERS の位置検証 (受信完了後、トレーラー後、CONNECT 本文中) をペイロード長の上限検査より先に移動し、上限を超える HEADERS でも不正なフレーム順序は `H3_FRAME_UNEXPECTED` の接続エラーになるようにした (RFC 9114 Section 4.1 / 4.4)。
+- QPACK ブロック中の保持データ上限は実装独自のリソース上限として扱い、接続エラーのまま変更しなかった。`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`、`RequestStream::max_qpack_blocked_bytes`、`Connection::check_qpack_blocked_buffer_limit` などの doc / コメントから RFC 9204 Section 7.4 の誤った引用を除き、RFC 9204 Section 2.2.1 の SHOULD とメモリ枯渇への考慮に基づく実装独自の上限であることを明記した。encoded field section 長の上限についても、Section 7.4 は整数値・整数エンコード長・文字列長の上限を求めており、field section 全体の長さ上限は実装独自であることを `src/qpack/mod.rs` と `src/limits.rs` の doc に整理した。
+- 既存テストの期待値を更新し、次のテストを追加した。
+  - `RequestStream` の encoded field section 長上限超過のストリームエラー化
+  - `Connection` の encoded field section 長 / 文字列長上限超過のストリームエラー化と接続継続 (別ストリームの有効なリクエスト受理)
+  - retry 経路の文字列長上限超過と encoded field section 長上限超過で `StreamErrorWithId` が返ること、対象ストリームのブロック解除と `stream_reset` 後の継続、他ストリームの処理継続
+  - retry 経路の不正参照が接続エラーのままであること
+  - 不正な位置の上限超過 HEADERS が `H3_FRAME_UNEXPECTED` の接続エラーになること (RequestStream の 3 状態と Connection)
+- `review-diff-code` を 3 周実行し、致命的・重大の指摘が 0 件になった。1 周目と 2 周目で見つかった、上限超過 HEADERS の位置検証順序、retry 経路のエラー分類テスト不足、ブロック中バッファ上限の RFC 9204 Section 7.4 誤引用、公開 doc のエラー契約の不足を修正した。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
+- 検証コマンド: `cargo fmt --all -- --check`、`cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功。
