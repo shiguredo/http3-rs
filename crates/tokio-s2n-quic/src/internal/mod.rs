@@ -54,12 +54,95 @@ pub(crate) fn reset_stream_on_stream_error(
     let Some(code) = reset_error_code(err, send_stream.id()) else {
         return;
     };
-    // H3 エラーコードは全て 2^62 未満 (RFC 9114 Section 8.1 の Error Code
-    // registry は 62-bit space / RFC 9000 Section 16 の VarInt 値域内) のため
-    // application::Error::new は常に成功する
-    let error =
-        s2n_quic::application::Error::new(code.code()).expect("H3 error code fits in VarInt range");
-    let _ = send_stream.reset(error);
+    let _ = send_stream.reset(application_error(code));
+}
+
+/// H3 エラーコードから s2n-quic のアプリケーションエラーを構築する
+///
+/// H3 エラーコードは全て 2^62 未満 (RFC 9114 Section 8.1 の Error Code 一覧と
+/// Section 11.2.3 の 62-bit space / RFC 9000 Section 16 の VarInt 値域内) のため
+/// `application::Error::new` は常に成功する。
+fn application_error(code: shiguredo_http3::ErrorCode) -> s2n_quic::application::Error {
+    s2n_quic::application::Error::new(code.code()).expect("H3 error code fits in VarInt range")
+}
+
+/// 送信を中断したストリームを H3_INTERNAL_ERROR で閉じる
+///
+/// 送信途中のストリームは不完全なメッセージであるため、正常終了 (暗黙の FIN)
+/// ではなく H3_INTERNAL_ERROR の RESET_STREAM で閉じる。ピアの STOP_SENDING を
+/// 受けた直後は s2n-quic の transport が STOP_SENDING のエラーコードで
+/// RESET_STREAM を送っているため、既にリセット済みのストリームではこの呼び出しは
+/// 反映されない。RESET_STREAM の送信失敗は無視する (接続自体が既に閉じている等のため)。
+pub(crate) fn reset_stream_with_internal_error(send_stream: &mut s2n_quic::stream::SendStream) {
+    let _ = send_stream.reset(application_error(shiguredo_http3::ErrorCode::InternalError));
+}
+
+/// 送信途中で破棄された `SendStream` を H3_INTERNAL_ERROR で閉じるガード
+///
+/// `send_stream_chunks` の正常終了時は `completed` を true にして無効化する。
+/// 送信・FIN 確定の失敗や、`.await` 中のキャンセルでガードがドロップされた場合は
+/// `H3_INTERNAL_ERROR` の RESET_STREAM で閉じ、`discard_stream` で H3 層の
+/// 未送信データを破棄する。
+struct SendStreamGuard<'a, D>
+where
+    D: FnMut(),
+{
+    send_stream: &'a mut s2n_quic::stream::SendStream,
+    discard_stream: D,
+    completed: bool,
+}
+
+impl<D> Drop for SendStreamGuard<'_, D>
+where
+    D: FnMut(),
+{
+    fn drop(&mut self) {
+        if !self.completed {
+            reset_stream_with_internal_error(self.send_stream);
+            (self.discard_stream)();
+        }
+    }
+}
+
+/// 送信バッファのチャンクを順に QUIC ストリームへ送る
+///
+/// `take_chunk` は H3 層の送信バッファから次のチャンクと FIN 交付を取り出す。
+/// 送信または FIN の確定に失敗した場合は `H3_INTERNAL_ERROR` の RESET_STREAM で
+/// 閉じ、`discard_stream` で H3 層に残る未送信データを破棄してエラーを返す。
+/// `.await` 中に呼び出し側の future がキャンセルされた場合も、同じ破棄処理を
+/// ガードのドロップで行う。
+pub(crate) async fn send_stream_chunks<T, D>(
+    send_stream: &mut s2n_quic::stream::SendStream,
+    mut take_chunk: T,
+    discard_stream: D,
+) -> crate::Result<()>
+where
+    T: FnMut() -> Option<(Vec<u8>, bool)>,
+    D: FnMut(),
+{
+    let mut guard = SendStreamGuard {
+        send_stream,
+        discard_stream,
+        completed: false,
+    };
+    while let Some((data, fin)) = take_chunk() {
+        if !data.is_empty() {
+            guard
+                .send_stream
+                .send(Bytes::from(data))
+                .await
+                .map_err(crate::Error::transport)?;
+        }
+        if fin {
+            guard
+                .send_stream
+                .finish()
+                .map_err(crate::Error::transport)?;
+            break;
+        }
+    }
+    guard.completed = true;
+    Ok(())
 }
 
 /// RESET_STREAM に使用するストリームエラーコードを返す
@@ -91,6 +174,203 @@ pub(crate) fn is_message_error_for_stream(err: &crate::Error, stream_id: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 送信を中断したストリームが H3_INTERNAL_ERROR の RESET_STREAM で閉じること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reset_stream_with_internal_error_sends_internal_error_code() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use s2n_quic::client::Connect;
+
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .expect("自己署名証明書の生成に成功すること");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+
+        let listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
+        let mut server = s2n_quic::Server::builder()
+            .with_tls((cert_pem.as_str(), key_pem.as_str()))
+            .expect("サーバー TLS の構築に成功すること")
+            .with_io(listen_addr)
+            .expect("サーバー IO の構築に成功すること")
+            .start()
+            .expect("サーバーの起動に成功すること");
+        let server_addr = server
+            .local_addr()
+            .expect("サーバーのアドレス取得に成功すること");
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut connection = server.accept().await.expect("接続の受理に成功すること");
+            let stream = connection
+                .accept_bidirectional_stream()
+                .await
+                .expect("双方向ストリームの受付に成功すること")
+                .expect("双方向ストリームが届くこと");
+            let (_recv, mut send) = stream.split();
+            // ピアからの送信停止を待たずに、送信失敗時の reset 処理を直接呼ぶ
+            reset_stream_with_internal_error(&mut send);
+            // クライアントが RESET_STREAM を確認するまで接続を保持する
+            let _ = release_rx.await;
+        });
+
+        let client = s2n_quic::Client::builder()
+            .with_tls(cert_pem.as_str())
+            .expect("クライアント TLS の構築に成功すること")
+            .with_io("0.0.0.0:0")
+            .expect("クライアント IO の構築に成功すること")
+            .start()
+            .expect("クライアントの起動に成功すること");
+        let mut connection = client
+            .connect(Connect::new(server_addr).with_server_name("localhost"))
+            .await
+            .expect("接続に成功すること");
+        let stream = connection
+            .open_bidirectional_stream()
+            .await
+            .expect("双方向ストリームのオープンに成功すること");
+        let (mut recv, _send) = stream.split();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), recv.receive())
+            .await
+            .expect("RESET_STREAM のタイムアウト待ちが完了すること")
+            .expect_err("FIN ではなく RESET_STREAM を期待した");
+        match err {
+            s2n_quic::stream::Error::StreamReset { error, .. } => {
+                assert_eq!(
+                    *error,
+                    shiguredo_http3::ErrorCode::InternalError.code(),
+                    "H3_INTERNAL_ERROR (0x102) で reset されること"
+                );
+            }
+            other => panic!("StreamReset を期待したが別のエラーが返った: {other}"),
+        }
+        release_tx.send(()).expect("サーバーへ終了を通知できること");
+
+        server_task
+            .await
+            .expect("サーバータスクの終了に成功すること");
+    }
+
+    /// 送信のキャンセルで中断したストリームが H3_INTERNAL_ERROR の RESET_STREAM で
+    /// 閉じられ、H3 層の未送信データが破棄されること
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_send_stream_chunks_cancel_resets_stream_and_discards() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use s2n_quic::client::Connect;
+
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .expect("自己署名証明書の生成に成功すること");
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+
+        let listen_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
+        let mut server = s2n_quic::Server::builder()
+            .with_tls((cert_pem.as_str(), key_pem.as_str()))
+            .expect("サーバー TLS の構築に成功すること")
+            .with_io(listen_addr)
+            .expect("サーバー IO の構築に成功すること")
+            .start()
+            .expect("サーバーの起動に成功すること");
+        let server_addr = server
+            .local_addr()
+            .expect("サーバーのアドレス取得に成功すること");
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut connection = server.accept().await.expect("接続の受理に成功すること");
+            let stream = connection
+                .accept_bidirectional_stream()
+                .await
+                .expect("双方向ストリームの受付に成功すること")
+                .expect("双方向ストリームが届くこと");
+            let (mut recv, _send) = stream.split();
+            ready_tx
+                .send(())
+                .expect("ストリーム受付をクライアントへ通知できること");
+            // フロー制御で送信が待機するよう、キャンセルされるまで受信しない
+            let _ = read_rx.await;
+            loop {
+                match recv.receive().await {
+                    Ok(Some(_data)) => continue,
+                    Ok(None) => panic!("キャンセル時に FIN ではなく RESET_STREAM が届くこと"),
+                    Err(e) => return e,
+                }
+            }
+        });
+
+        let client = s2n_quic::Client::builder()
+            .with_tls(cert_pem.as_str())
+            .expect("クライアント TLS の構築に成功すること")
+            .with_io("0.0.0.0:0")
+            .expect("クライアント IO の構築に成功すること")
+            .start()
+            .expect("クライアントの起動に成功すること");
+        let mut connection = client
+            .connect(Connect::new(server_addr).with_server_name("localhost"))
+            .await
+            .expect("接続に成功すること");
+        let stream = connection
+            .open_bidirectional_stream()
+            .await
+            .expect("双方向ストリームのオープンに成功すること");
+        let (_recv, mut send) = stream.split();
+        ready_rx
+            .await
+            .expect("サーバーのストリーム受付を確認できること");
+
+        let discarded = Arc::new(AtomicBool::new(false));
+        let discarded_in_closure = Arc::clone(&discarded);
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            send_stream_chunks(
+                &mut send,
+                || Some((vec![0u8; 64 * 1024], false)),
+                || {
+                    discarded_in_closure.store(true, Ordering::SeqCst);
+                },
+            ),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "フロー制御待ちの送信がタイムアウトでキャンセルされること"
+        );
+        assert!(
+            discarded.load(Ordering::SeqCst),
+            "キャンセル時に H3 層の未送信データが破棄されること"
+        );
+        read_tx
+            .send(())
+            .expect("サーバーへ読み取り開始を通知できること");
+
+        let err = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("サーバータスクのタイムアウト待ちが完了すること")
+            .expect("サーバータスクの終了に成功すること");
+        match err {
+            s2n_quic::stream::Error::StreamReset { error, .. } => {
+                assert_eq!(
+                    *error,
+                    shiguredo_http3::ErrorCode::InternalError.code(),
+                    "キャンセル時に H3_INTERNAL_ERROR (0x102) で reset されること"
+                );
+            }
+            other => panic!("StreamReset を期待したが別のエラーが返った: {other}"),
+        }
+    }
 
     #[test]
     fn test_classify_uni_recv_data_and_fin() {

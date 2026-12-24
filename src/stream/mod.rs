@@ -2,6 +2,8 @@
 //!
 //! HTTP/3 で使用されるストリームの管理とバッファリングを提供。
 
+use std::collections::VecDeque;
+
 mod control;
 pub mod request;
 
@@ -152,11 +154,15 @@ impl StreamState {
 }
 
 /// 送信バッファ
+///
+/// 送信データをチャンクごとに保持する。`peek` は先頭チャンクだけを返し、
+/// `consume` は先頭チャンクから消費する。先頭チャンクの一部だけを消費した状態で
+/// `take` を呼ぶと、残りを新しい `Vec` に詰めるコピーが 1 回発生する。
 #[derive(Debug, Default)]
 pub struct SendBuffer {
-    /// バッファデータ
-    data: Vec<u8>,
-    /// 消費済みオフセット
+    /// 未消費のチャンク
+    chunks: VecDeque<Vec<u8>>,
+    /// 先頭チャンクの消費済みオフセット
     consumed: usize,
     /// FIN フラグ
     fin: bool,
@@ -171,8 +177,23 @@ impl SendBuffer {
     }
 
     /// データを追加
+    ///
+    /// 渡されたデータをコピーして新しいチャンクとして末尾に積む。
+    /// 空のスライスは積まない。
     pub fn push(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if !data.is_empty() {
+            self.chunks.push_back(data.to_vec());
+        }
+    }
+
+    /// チャンクを所有権ごと追加
+    ///
+    /// 渡された `Vec` はコピーせず、そのままチャンクとして末尾に積む。
+    /// 空の `Vec` は積まない。
+    pub fn push_vec(&mut self, data: Vec<u8>) {
+        if !data.is_empty() {
+            self.chunks.push_back(data);
+        }
     }
 
     /// FIN を設定
@@ -185,17 +206,54 @@ impl SendBuffer {
         self.fin
     }
 
-    /// 送信可能なデータを取得
+    /// 先頭チャンクの未消費データを取得
+    ///
+    /// チャンクが空の場合は空のスライスを返す。返却単位は先頭チャンクだけであり、
+    /// 後続のチャンクは `consume` で先頭チャンクを消費した後に取得できる。
     pub fn peek(&self) -> &[u8] {
-        &self.data[self.consumed..]
+        match self.chunks.front() {
+            Some(front) => &front[self.consumed..],
+            None => &[],
+        }
     }
 
-    /// データを消費
-    pub fn consume(&mut self, len: usize) {
-        self.consumed += len;
-        if self.consumed >= self.data.len() / 2 {
-            self.data.drain(..self.consumed);
+    /// 先頭チャンクを所有権ごと取得する
+    ///
+    /// 先頭チャンクの消費済みオフセットが 0 の場合はコピーしない。`consume` で
+    /// チャンクの一部だけを消費している場合だけ、未消費の残りを新しい `Vec` に
+    /// 詰めるコピーが 1 回発生する。チャンクが空の場合は空の `Vec` を返す。
+    pub fn take(&mut self) -> Vec<u8> {
+        let Some(front) = self.chunks.pop_front() else {
+            return Vec::new();
+        };
+        if self.consumed == 0 {
+            front
+        } else {
+            let data = front[self.consumed..].to_vec();
             self.consumed = 0;
+            data
+        }
+    }
+
+    /// 先頭チャンクからデータを消費
+    ///
+    /// `len` が先頭チャンクの未消費長を超える場合は、後続のチャンクも順に消費する。
+    /// 先頭チャンクの一部だけを消費した場合、未消費の残りは `peek` が返し、
+    /// `take` は残りを新しい `Vec` にコピーする。
+    pub fn consume(&mut self, mut len: usize) {
+        while len > 0 {
+            let Some(front) = self.chunks.front() else {
+                break;
+            };
+            let remaining = front.len() - self.consumed;
+            if len >= remaining {
+                len -= remaining;
+                self.chunks.pop_front();
+                self.consumed = 0;
+            } else {
+                self.consumed += len;
+                break;
+            }
         }
     }
 
@@ -205,7 +263,7 @@ impl SendBuffer {
     /// 状態になった場合に使用する。破棄後は `is_data_consumed` が true になるため、
     /// 両方向クローズ後に `Connection::remove_stream_if_done` で除去される。
     pub fn discard(&mut self) {
-        self.data.clear();
+        self.chunks.clear();
         self.consumed = 0;
         self.fin = false;
         self.fin_sent = false;
@@ -213,7 +271,7 @@ impl SendBuffer {
 
     /// 送信待ちデータがあるか (FIN-only も含む)
     pub fn has_pending(&self) -> bool {
-        self.consumed < self.data.len() || (self.fin && !self.fin_sent)
+        !self.chunks.is_empty() || (self.fin && !self.fin_sent)
     }
 
     /// データが全て消費済みかどうか
@@ -221,7 +279,7 @@ impl SendBuffer {
     /// `has_pending` と違い FIN を含まないデータ専用の判定であり、
     /// 「FIN 設定済み && データ全消費済み && 未交付」の FIN 交付条件に使う。
     pub fn is_data_consumed(&self) -> bool {
-        self.consumed >= self.data.len()
+        self.chunks.is_empty()
     }
 
     /// FIN を引き渡し済みとしてマークする
@@ -236,7 +294,7 @@ impl SendBuffer {
 
     /// すべてのデータが送信済みで FIN も送信済みか
     pub fn is_complete(&self) -> bool {
-        self.consumed >= self.data.len() && self.fin && self.fin_sent
+        self.chunks.is_empty() && self.fin && self.fin_sent
     }
 }
 
@@ -413,6 +471,60 @@ mod tests {
         assert!(buf.is_fin_sent());
         assert!(buf.is_complete());
         assert!(!buf.has_pending());
+    }
+
+    #[test]
+    fn test_send_buffer_push_vec_and_take_without_copy() {
+        // 未消費のチャンクは take で所有権ごと返し、新しい確保を起こさない
+        let mut buf = SendBuffer::new();
+        let data = vec![0x11u8, 0x22, 0x33];
+        let data_ptr = data.as_ptr();
+        buf.push_vec(data);
+        assert_eq!(buf.peek(), &[0x11, 0x22, 0x33]);
+
+        let taken = buf.take();
+        assert_eq!(taken, vec![0x11, 0x22, 0x33]);
+        assert_eq!(taken.as_ptr(), data_ptr);
+        assert!(!buf.has_pending());
+        assert!(buf.is_data_consumed());
+    }
+
+    #[test]
+    fn test_send_buffer_take_after_partial_consume_copies_remainder() {
+        // 先頭チャンクの一部だけを消費した後の take は残りを新しい Vec にコピーする
+        let mut buf = SendBuffer::new();
+        let data = vec![1u8, 2, 3, 4];
+        let data_ptr = data.as_ptr();
+        buf.push_vec(data);
+        buf.consume(1);
+        assert_eq!(buf.peek(), &[2, 3, 4]);
+
+        let taken = buf.take();
+        assert_eq!(taken, vec![2, 3, 4]);
+        // 元の Vec が生存している間に新しい Vec を確保するため、ポインタは一致しない
+        assert_ne!(taken.as_ptr(), data_ptr);
+        assert!(!buf.has_pending());
+        assert!(buf.is_data_consumed());
+    }
+
+    #[test]
+    fn test_send_buffer_multiple_chunks_and_consume_across_chunks() {
+        // 複数チャンクを積んだ場合、consume が先頭チャンクを超えて後続へ進む
+        let mut buf = SendBuffer::new();
+        buf.push(b"abc");
+        buf.push(b"def");
+        assert_eq!(buf.peek(), b"abc");
+
+        buf.consume(4);
+        assert_eq!(buf.peek(), b"ef");
+        assert_eq!(buf.take().as_slice(), b"ef");
+        assert!(!buf.has_pending());
+
+        // 空のチャンクは積まれない
+        buf.push(&[]);
+        buf.push_vec(Vec::new());
+        assert!(!buf.has_pending());
+        assert_eq!(buf.take(), Vec::<u8>::new());
     }
 
     #[test]

@@ -10,6 +10,11 @@
 use shiguredo_http3::webtransport::DraftVersion;
 use shiguredo_http3::{ClientConnection, Error, ErrorCode, ServerConnection, Settings, VarInt};
 
+#[path = "helpers/stream_data.rs"]
+mod stream_data;
+
+use stream_data::take_all_stream_data;
+
 /// draft-15 / 16 の SETTINGS_WT_ENABLED コードポイント
 const WT_ENABLED_DRAFT15_16: u64 = 0x2c7cf000;
 /// draft-17 の SETTINGS_WT_ENABLED コードポイント
@@ -271,10 +276,7 @@ fn server_control_with_drafts(versions: &[DraftVersion]) -> Vec<u8> {
     server
         .set_control_stream_id(3)
         .expect("テスト用の制御ストリーム設定に成功すること");
-    let (control, _) = server
-        .take_stream_data(3)
-        .expect("テスト用のサーバー SETTINGS 取得に成功すること");
-    control
+    take_all_stream_data(|| server.take_stream_data(3)).0
 }
 
 #[test]

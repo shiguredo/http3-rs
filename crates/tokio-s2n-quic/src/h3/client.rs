@@ -168,7 +168,8 @@ impl H3Client {
         let (mut recv_stream, mut send_stream) = stream.split();
 
         // Sans I/O でリクエストをエンコード
-        let (request_data, request_fin) = {
+        let fin = request.body.is_empty();
+        let h3_stream_id = {
             let mut s = self.state.lock().expect("mutex should not be poisoned");
 
             let mut headers = Vec::new();
@@ -182,41 +183,42 @@ impl H3Client {
                 headers.push(Header::new(name.as_slice(), value.as_slice())?);
             }
 
-            let fin = request.body.is_empty();
             let h3_stream_id = s.send_request(&headers, fin)?;
 
             if !fin {
-                s.h3_conn.send_body(h3_stream_id, &request.body, true)?;
+                s.h3_conn.send_body_vec(h3_stream_id, request.body, true)?;
             }
 
             // h3_stream_id は Sans I/O が割り当てたもの
             // s2n-quic の stream_id と一致するはず
             assert_eq!(h3_stream_id, stream_id);
 
-            // エンコード済みデータを取得 (FIN 交付までループする)
-            // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
-            // 送信方向クローズがメッセージ終端を表すことは RFC 9114 Section 4.1 が定める
-            let mut request_data = Vec::new();
-            let mut request_fin = false;
-            while let Some((data, fin)) = s.get_stream_data(h3_stream_id) {
-                request_data.extend_from_slice(&data);
-                request_fin = fin;
-                if fin {
-                    break;
-                }
-            }
-            (request_data, request_fin)
+            h3_stream_id
         };
 
         // エンコード時に QPACK データが生成される可能性がある
         flush_qpack(&self.state, &self.qpack_tx);
 
-        // リクエスト送信
-        send_stream.send(Bytes::from(request_data)).await?;
-        // FIN 交付を受領した場合のみ finish() する
-        if request_fin {
-            send_stream.finish()?;
-        }
+        // リクエスト送信。送信バッファのチャンクを 1 つずつ送る。
+        // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
+        // 送信方向クローズがメッセージ終端を表すことは RFC 9114 Section 4.1 が定める。
+        crate::internal::send_stream_chunks(
+            &mut send_stream,
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .h3_conn
+                    .take_stream_data(h3_stream_id)
+            },
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .discard_stream(h3_stream_id);
+            },
+        )
+        .await?;
 
         // レスポンス受信
         //

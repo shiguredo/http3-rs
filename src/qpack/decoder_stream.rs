@@ -86,6 +86,15 @@ impl DecoderStream {
         &self.send_buffer
     }
 
+    /// 保留中の全送信データを所有権ごと取得
+    ///
+    /// デコーダーストリームの命令は unframed (RFC 9204 Section 4.2) であり、
+    /// 保留中の全データをそのまま 1 つの送信データとして取り出せる。取得後、
+    /// 送信バッファは空になる。
+    pub fn take_data(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.send_buffer)
+    }
+
     /// 送信データを消費
     pub fn consume_data(&mut self, len: usize) {
         if len >= self.send_buffer.len() {
@@ -229,6 +238,32 @@ impl DecoderStreamReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_take_data_moves_out_pending_bytes() {
+        // take_data は保留中の全データを所有権ごと返し、送信バッファを空にする
+        let mut stream = DecoderStream::new();
+        stream.encode_section_acknowledgment(4);
+        let ptr = stream.get_data().as_ptr();
+        let expected = stream.get_data().to_vec();
+
+        let taken = stream.take_data();
+        assert_eq!(taken, expected, "保留中のデータがそのまま返ること");
+        assert_eq!(
+            taken.as_ptr(),
+            ptr,
+            "送信バッファのデータをコピーせず所有権ごと返すこと"
+        );
+        assert!(
+            stream.get_data().is_empty(),
+            "取得後は送信バッファが空であること"
+        );
+        assert!(!stream.has_pending(), "取得後は送信待ちデータがないこと");
+        assert!(
+            stream.take_data().is_empty(),
+            "空の場合は空の Vec を返すこと"
+        );
+    }
 
     #[test]
     fn test_encode_section_acknowledgment() {

@@ -4,15 +4,23 @@
 
 use crate::connection::Role;
 use crate::error::{Error, ErrorCode};
-use crate::frame::{self, DataPayload, Frame, HeadersPayload};
+use crate::frame::{self, Frame, FrameType};
 use crate::limits::DEFAULT_MAX_RECEIVED_BODY_SIZE;
 use crate::qpack::Header;
 use crate::qpack::{
     DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE, DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES,
 };
+use crate::varint::VarInt;
 use crate::webtransport::stream::is_wt_stream_frame_type;
 
 use super::{RecvBuffer, SendBuffer, StreamKind, StreamState};
+
+/// フレームヘッダーとペイロードを 1 チャンクにまとめるペイロード長の上限 (バイト)
+///
+/// 4 KiB 以下のペイロードはフレームヘッダーと 1 つの `Vec` にまとめ、チャンク数と
+/// 確保回数を減らす。4 KiB を超えるペイロードはヘッダーとペイロードを別チャンクに
+/// して、フレームエンコーダーで全体を結合バッファへコピーすることを避ける。
+const SMALL_PAYLOAD_CHUNK_THRESHOLD: usize = 4 * 1024;
 
 /// リクエストストリーム送信状態
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +219,8 @@ impl RequestStream {
     /// Connection が QPACK エンコードを行い、エンコード済みデータを渡す。
     /// `is_interim` が true の場合は 1xx 中間レスポンスとして扱い、
     /// DATA/トレーラーの送信を禁止する (RFC 9114 Section 4.1)。
+    /// エンコード済みデータが 4 KiB 以下の場合はフレームヘッダーと 1 チャンクにまとめ、
+    /// 4 KiB を超える場合はフレームヘッダーと別チャンクに積む。
     pub fn send_encoded_headers(
         &mut self,
         encoded: &[u8],
@@ -250,18 +260,9 @@ impl RequestStream {
             return Err(Error::StreamError(ErrorCode::MessageError));
         }
 
-        // HEADERS フレーム
-        let frame = Frame::Headers(HeadersPayload::new(encoded.to_vec()));
-        // HEADERS は内部で構築するペイロード長 (QPACK エンコード結果) しか扱わず、
-        // 必ず VarInt 範囲内に収まる。将来型レベルに昇格予定。
-        let frame_len =
-            frame::encoded_frame_len(&frame).expect("HEADERS frame length fits in VarInt");
-        let mut frame_buf = vec![0u8; frame_len];
-        let written =
-            frame::encode_frame(&mut frame_buf, &frame).expect("encoded_frame_len validated above");
-        debug_assert_eq!(written, frame_len);
-
-        self.send_buf.push(&frame_buf);
+        // HEADERS フレーム。ペイロード全体をフレームエンコーダーでコピーせず、
+        // ヘッダーとペイロードのチャンクとして積む。
+        self.push_frame_from_slice(FrameType::Headers, encoded);
 
         // 状態遷移
         match self.send_state {
@@ -289,33 +290,16 @@ impl RequestStream {
     }
 
     /// ボディを送信
+    ///
+    /// ペイロードが 4 KiB 以下の場合はフレームヘッダーと 1 チャンクにまとめ、
+    /// 4 KiB を超える場合はフレームヘッダーとペイロードを別チャンクに積む。
     pub fn send_body(&mut self, data: &[u8], fin: bool) -> Result<(), Error> {
-        if !self.state.can_send() {
-            return Err(Error::StreamClosed(self.stream_id));
-        }
-
-        // DATA 送信可否の検証 (RFC 9114 Section 4.1, 4.4)
-        // HEADERS 前、1xx 中間レスポンス後、トレーラー後の DATA は不正
-        match self.send_state {
-            RequestSendState::HeadersSent | RequestSendState::SendingBody => {}
-            _ => {
-                return Err(Error::StreamError(ErrorCode::FrameUnexpected));
-            }
-        }
+        self.check_can_send_data()?;
 
         if !data.is_empty() {
-            // DATA フレーム
-            let frame = Frame::Data(DataPayload::new(data.to_vec()));
-            // DATA フレームのペイロード長は呼び出し側スライス長と一致するため、必ず
-            // VarInt 範囲内 (`usize` の上限値 < 2^62 - 1)。
-            let frame_len =
-                frame::encoded_frame_len(&frame).expect("DATA frame length fits in VarInt");
-            let mut frame_buf = vec![0u8; frame_len];
-            let written = frame::encode_frame(&mut frame_buf, &frame)
-                .expect("encoded_frame_len validated above");
-            debug_assert_eq!(written, frame_len);
-
-            self.send_buf.push(&frame_buf);
+            // DATA フレーム。ペイロード全体をフレームエンコーダーでコピーせず、
+            // ヘッダーとペイロードのチャンクとして積む。
+            self.push_frame_from_slice(FrameType::Data, data);
             self.send_state = RequestSendState::SendingBody;
         }
 
@@ -326,6 +310,89 @@ impl RequestStream {
         }
 
         Ok(())
+    }
+
+    /// ボディを所有権ごと送信
+    ///
+    /// ペイロードの `Vec` はコピーせず、フレームヘッダーと別チャンクとして積む。
+    /// 4 KiB 以下のペイロードでもコピーを避けるためヘッダーとペイロードを分ける。
+    /// 空のペイロードでは DATA フレームを積まない。
+    /// `fin=true` の場合は送信方向クローズ (FIN) を設定し、データ全消費後の追加
+    /// 呼び出しで FIN が交付される (RFC 9114 Section 4.1)。
+    pub fn send_body_vec(&mut self, data: Vec<u8>, fin: bool) -> Result<(), Error> {
+        self.check_can_send_data()?;
+
+        if !data.is_empty() {
+            self.push_frame_from_vec(FrameType::Data, data);
+            self.send_state = RequestSendState::SendingBody;
+        }
+
+        if fin {
+            self.send_buf.set_fin();
+            self.state.close_local();
+            self.send_state = RequestSendState::Complete;
+        }
+
+        Ok(())
+    }
+
+    /// DATA フレームを送信できる状態かを検証する
+    fn check_can_send_data(&self) -> Result<(), Error> {
+        if !self.state.can_send() {
+            return Err(Error::StreamClosed(self.stream_id));
+        }
+
+        // DATA 送信可否の検証 (RFC 9114 Section 4.1, 4.4)
+        // HEADERS 前、1xx 中間レスポンス後、トレーラー後の DATA は不正
+        match self.send_state {
+            RequestSendState::HeadersSent | RequestSendState::SendingBody => Ok(()),
+            _ => Err(Error::StreamError(ErrorCode::FrameUnexpected)),
+        }
+    }
+
+    /// スライスのペイロードをフレームとして積む
+    ///
+    /// 4 KiB 以下はフレームヘッダーとペイロードを 1 チャンクにまとめる。4 KiB を
+    /// 超える場合はヘッダーとペイロードを別チャンクに分け、ペイロード全体を
+    /// フレームエンコーダーで結合バッファへコピーすることを避ける。
+    fn push_frame_from_slice(&mut self, frame_type: FrameType, payload: &[u8]) {
+        let frame_type = VarInt::from_static(frame_type as u64);
+        let payload_len =
+            VarInt::new(payload.len() as u64).expect("frame payload length fits in VarInt");
+        let header_len = frame_type.encoded_len() + payload_len.encoded_len();
+
+        if payload.len() <= SMALL_PAYLOAD_CHUNK_THRESHOLD {
+            let mut chunk = vec![0u8; header_len + payload.len()];
+            let written = frame::encode_frame_header(&mut chunk, frame_type, payload_len)
+                .expect("frame header fits in allocated chunk");
+            debug_assert_eq!(written, header_len);
+            chunk[header_len..].copy_from_slice(payload);
+            self.send_buf.push_vec(chunk);
+        } else {
+            self.push_frame_header(frame_type, payload_len, header_len);
+            self.send_buf.push(payload);
+        }
+    }
+
+    /// 所有権を持つペイロードをフレームとして積む
+    ///
+    /// ペイロードはコピーせず、常にフレームヘッダーと別チャンクにする。
+    fn push_frame_from_vec(&mut self, frame_type: FrameType, payload: Vec<u8>) {
+        let frame_type = VarInt::from_static(frame_type as u64);
+        let payload_len =
+            VarInt::new(payload.len() as u64).expect("frame payload length fits in VarInt");
+        let header_len = frame_type.encoded_len() + payload_len.encoded_len();
+        self.push_frame_header(frame_type, payload_len, header_len);
+        self.send_buf.push_vec(payload);
+    }
+
+    /// フレームヘッダーだけを 1 チャンクとして積む
+    fn push_frame_header(&mut self, frame_type: VarInt, payload_len: VarInt, header_len: usize) {
+        let mut header = vec![0u8; header_len];
+        let written = frame::encode_frame_header(&mut header, frame_type, payload_len)
+            .expect("frame header fits in allocated header");
+        debug_assert_eq!(written, header_len);
+        self.send_buf.push_vec(header);
     }
 
     /// データを受信
@@ -544,14 +611,30 @@ impl RequestStream {
         self.recv_headers = headers;
     }
 
-    /// 送信データを取得
+    /// 送信データの先頭チャンクを取得
     ///
     /// FIN はデータが全て消費された後の追加呼び出しで `(空, true)` として交付される
     /// (RFC 9114 Section 4.1: ストリームの送信方向クローズ)。
     /// FIN の交付条件は「FIN 設定済み && データ全消費済み && 未交付 (`!fin_sent`)」であり、
     /// 交付済み (`fin_sent`) の場合は FIN を返さない (FIN は 1 回だけ交付される)。
+    /// 返却単位は先頭チャンクだけであり、後続チャンクは `consume_send_data` で
+    /// 先頭チャンクを消費した後に取得できる。
     pub fn get_send_data(&self) -> (&[u8], bool) {
         (self.send_buf.peek(), self.has_fin_pending())
+    }
+
+    /// 送信データの先頭チャンクを所有権ごと取得
+    ///
+    /// FIN の交付条件は `get_send_data` と同じであり、データが残っている場合は
+    /// FIN を返さない。FIN を交付する条件を満たす場合は `(空, true)` を返す。
+    /// FIN の交付済みマークは呼び出し側が行う (`Connection::take_stream_data` が行う)。
+    /// 先頭チャンクに部分消費が残っている場合だけ、残りを新しい `Vec` に詰める
+    /// コピーが 1 回発生する (`SendBuffer::take` の契約)。
+    pub fn take_send_data(&mut self) -> (Vec<u8>, bool) {
+        if self.has_fin_pending() {
+            return (Vec::new(), true);
+        }
+        (self.send_buf.take(), false)
     }
 
     /// FIN を交付すべきかどうか (FIN 設定済み && データ全消費済み && 未交付)
@@ -574,6 +657,11 @@ impl RequestStream {
     }
 
     /// 送信データを消費
+    ///
+    /// 先頭チャンクから `len` バイト消費する。先頭チャンクの一部だけを消費した場合、
+    /// 未消費の残りは `get_send_data` が返し、`take_send_data` は残りを新しい `Vec` に
+    /// 詰めるコピーが 1 回発生する。先頭チャンクを超える長さを渡した場合は後続チャンクも
+    /// 順に消費する。
     pub fn consume_send_data(&mut self, len: usize) {
         self.send_buf.consume(len);
     }
@@ -786,6 +874,183 @@ mod tests {
         // FIN は最後のデータ消費後に true になる
     }
 
+    /// HEADERS を送信して先頭チャンクを取り除いた RequestStream を作る
+    fn stream_with_headers_sent() -> RequestStream {
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream
+            .send_encoded_headers(b"\x00\x00", false, false)
+            .expect("テスト用の処理に成功すること");
+        let (chunk, fin) = stream.take_send_data();
+        assert!(!chunk.is_empty(), "HEADERS チャンクが生成されること");
+        assert!(!fin, "HEADERS 送信時点では FIN ではないこと");
+        stream
+    }
+
+    #[test]
+    fn test_request_stream_send_body_chunk_boundary() {
+        // 4 KiB 以下の DATA はフレームヘッダーと 1 チャンクにまとめ、
+        // 4 KiB を超える DATA はフレームヘッダーとペイロードを別チャンクにする
+        let mut stream = stream_with_headers_sent();
+
+        stream
+            .send_body(b"hello", false)
+            .expect("テスト用の処理に成功すること");
+        let (chunk, fin) = stream.take_send_data();
+        assert!(!fin, "データ送信時点では FIN ではないこと");
+        assert_eq!(
+            chunk.len(),
+            2 + 5,
+            "DATA ヘッダーとペイロードが 1 チャンクであること"
+        );
+        assert_eq!(&chunk[2..], b"hello", "ペイロードが末尾に配置されること");
+        assert_eq!(
+            stream.take_send_data(),
+            (Vec::new(), false),
+            "1 チャンクにまとめた後は後続のデータがないこと"
+        );
+
+        // ちょうど 4 KiB はフレームヘッダーと 1 チャンクにまとめる境界である
+        let boundary = vec![0x99u8; 4096];
+        stream
+            .send_body(&boundary, false)
+            .expect("テスト用の処理に成功すること");
+        let (chunk, fin) = stream.take_send_data();
+        assert!(!fin, "境界のデータ送信時点では FIN ではないこと");
+        assert_eq!(
+            chunk.len(),
+            3 + 4096,
+            "4 KiB ちょうどでは DATA ヘッダーとペイロードが 1 チャンクになること"
+        );
+        assert_eq!(&chunk[3..], boundary.as_slice(), "ペイロードが一致すること");
+
+        let large = vec![0x42u8; 4097];
+        stream
+            .send_body(&large, false)
+            .expect("テスト用の処理に成功すること");
+        let (header, fin) = stream.take_send_data();
+        assert!(!fin, "先頭チャンクはデータとして交付されること");
+        assert_eq!(header.len(), 3, "DATA ヘッダーだけが先頭チャンクになること");
+        let (payload, fin) = stream.take_send_data();
+        assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+        assert_eq!(payload.len(), 4097, "ペイロードが別チャンクになること");
+        assert_eq!(
+            payload.as_slice(),
+            large.as_slice(),
+            "ペイロードが一致すること"
+        );
+    }
+
+    #[test]
+    fn test_request_stream_send_encoded_headers_chunk_boundary() {
+        // HEADERS も send_body と同じ 4 KiB の結合規則を使う
+        let mut small_stream = RequestStream::new(0, Role::Server);
+        let small = vec![0x11u8; 4096];
+        small_stream
+            .send_encoded_headers(&small, false, false)
+            .expect("テスト用の処理に成功すること");
+        let (chunk, fin) = small_stream.take_send_data();
+        assert!(!fin, "データ取得時点では FIN ではないこと");
+        assert_eq!(
+            chunk.len(),
+            3 + 4096,
+            "4 KiB の HEADERS はヘッダーとペイロードが 1 チャンクになること"
+        );
+        assert_eq!(&chunk[3..], small.as_slice(), "ペイロードが一致すること");
+        assert_eq!(
+            small_stream.take_send_data(),
+            (Vec::new(), false),
+            "1 チャンクにまとめた後は後続のデータがないこと"
+        );
+
+        let mut large_stream = RequestStream::new(0, Role::Server);
+        let large = vec![0x22u8; 4097];
+        large_stream
+            .send_encoded_headers(&large, false, false)
+            .expect("テスト用の処理に成功すること");
+        let (header, fin) = large_stream.take_send_data();
+        assert!(!fin, "先頭チャンクはデータとして交付されること");
+        assert_eq!(
+            header.len(),
+            3,
+            "HEADERS ヘッダーだけが先頭チャンクになること"
+        );
+        let (payload, fin) = large_stream.take_send_data();
+        assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+        assert_eq!(payload.len(), 4097, "ペイロードが別チャンクになること");
+        assert_eq!(
+            payload.as_slice(),
+            large.as_slice(),
+            "ペイロードが一致すること"
+        );
+    }
+
+    #[test]
+    fn test_request_stream_send_body_vec_uses_ownership() {
+        // send_body_vec は 4 KiB 以下でもヘッダーとペイロードを分け、ペイロードをコピーしない
+        let mut stream = stream_with_headers_sent();
+        let payload = vec![0x33u8, 0x44, 0x55, 0x66, 0x77];
+        let payload_ptr = payload.as_ptr();
+        stream
+            .send_body_vec(payload, true)
+            .expect("テスト用の処理に成功すること");
+
+        let (header, fin) = stream.take_send_data();
+        assert!(!fin, "ヘッダー取得時点では FIN ではないこと");
+        assert_eq!(header.len(), 2, "DATA ヘッダーだけが先頭チャンクになること");
+
+        let (owned_payload, fin) = stream.take_send_data();
+        assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+        assert_eq!(owned_payload.as_slice(), &[0x33, 0x44, 0x55, 0x66, 0x77]);
+        assert_eq!(
+            owned_payload.as_ptr(),
+            payload_ptr,
+            "ペイロードがコピーされず所有権ごと返ること"
+        );
+
+        let (fin_data, fin) = stream.take_send_data();
+        assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+        assert!(fin, "全データ消費後に FIN が交付されること");
+
+        // FIN を交付済みにすると、以後は FIN を返さない
+        stream.mark_fin_sent();
+        assert_eq!(
+            stream.take_send_data(),
+            (Vec::new(), false),
+            "FIN 交付済みの場合は FIN を返さないこと"
+        );
+    }
+
+    #[test]
+    fn test_request_stream_send_body_vec_empty_fin_and_errors() {
+        // HEADERS 送信前の DATA 送信は FrameUnexpected
+        let mut stream = RequestStream::new(0, Role::Server);
+        let err = stream
+            .send_body_vec(vec![1u8, 2], false)
+            .expect_err("HEADERS 前の DATA 送信は拒否されること");
+        assert!(
+            matches!(err, Error::StreamError(ErrorCode::FrameUnexpected)),
+            "H3_FRAME_UNEXPECTED になること: {err:?}"
+        );
+
+        // HEADERS 送信後の空ボディ + FIN は DATA フレームを積まず FIN を交付する
+        stream = stream_with_headers_sent();
+        stream
+            .send_body_vec(Vec::new(), true)
+            .expect("空ボディの送信に成功すること");
+        let (chunk, fin) = stream.take_send_data();
+        assert!(chunk.is_empty(), "空ボディでは DATA フレームを積まないこと");
+        assert!(fin, "空ボディ + fin=true で FIN が交付されること");
+
+        // FIN 後の DATA 送信は StreamClosed
+        let err = stream
+            .send_body_vec(vec![1u8, 2], false)
+            .expect_err("FIN 後の DATA 送信は拒否されること");
+        assert!(
+            matches!(err, Error::StreamClosed(0)),
+            "FIN 後はストリームクローズエラーになること: {err:?}"
+        );
+    }
+
     #[test]
     fn test_request_stream_get_send_data_fin_delivery() {
         // FIN はデータ全消費後の追加呼び出しで (空, fin=true) として交付される
@@ -808,16 +1073,23 @@ mod tests {
             .send_body(b"hello", true)
             .expect("テスト用の処理に成功すること");
 
-        // データ消費前は fin=false (FIN はデータと同時に交付されない)
-        let (data, fin) = stream.get_send_data();
-        assert!(!data.is_empty());
-        assert!(!fin);
-
-        // 全データ消費後の追加呼び出しで (空, fin=true) が交付される
-        stream.consume_send_data(data.len());
-        let (data, fin) = stream.get_send_data();
-        assert!(data.is_empty());
-        assert!(fin);
+        // データが残っている間は fin=false で、チャンクごとに消費する
+        let mut chunk_count = 0;
+        loop {
+            let (data, fin) = stream.get_send_data();
+            if fin {
+                assert!(data.is_empty(), "FIN とデータは同時に交付されない");
+                break;
+            }
+            assert!(!data.is_empty(), "データが残っている間は空にならない");
+            chunk_count += 1;
+            let len = data.len();
+            stream.consume_send_data(len);
+        }
+        assert!(
+            chunk_count >= 2,
+            "HEADERS と DATA のチャンクが取得できること"
+        );
 
         // mark_fin_sent 後は FIN が交付されない (FIN は 1 回だけ)
         stream.mark_fin_sent();

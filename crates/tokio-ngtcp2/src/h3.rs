@@ -207,11 +207,11 @@ impl H3Connection {
         }
     }
 
-    /// ボディを送信する
-    fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<()> {
+    /// ボディを所有権ごと送信する
+    fn send_body_vec(&mut self, stream_id: u64, data: Vec<u8>, fin: bool) -> Result<()> {
         match self {
-            Self::Client(conn) => conn.send_body(stream_id, data, fin)?,
-            Self::Server(conn) => conn.send_body(stream_id, data, fin)?,
+            Self::Client(conn) => conn.send_body_vec(stream_id, data, fin)?,
+            Self::Server(conn) => conn.send_body_vec(stream_id, data, fin)?,
         }
         Ok(())
     }
@@ -440,9 +440,9 @@ impl H3State {
         Ok(())
     }
 
-    /// ボディを送信する
-    pub(crate) fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<()> {
-        self.conn.send_body(stream_id, data, fin)
+    /// ボディを所有権ごと送信する
+    pub(crate) fn send_body_vec(&mut self, stream_id: u64, data: Vec<u8>, fin: bool) -> Result<()> {
+        self.conn.send_body_vec(stream_id, data, fin)
     }
 
     /// WebTransport ストリームを登録する

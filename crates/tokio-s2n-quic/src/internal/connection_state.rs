@@ -63,6 +63,18 @@ impl ServerConnectionState {
         result
     }
 
+    /// 送信に失敗したストリームの H3 層の未送信データを破棄する
+    ///
+    /// QUIC からの STOP_SENDING 受信時と同じ扱いで、送信方向を閉じて送信バッファを
+    /// 破棄する。RESET_STREAM の送出は呼び出し側 (SendStreamGuard) が行う。
+    /// 通常のストリームでは `Event::StopSending` を、WebTransport の CONNECT
+    /// ストリームではセッション終了イベントを生成する。
+    pub(crate) fn discard_stream(&mut self, stream_id: u64) {
+        let _ = self
+            .h3_conn
+            .stop_sending(stream_id, shiguredo_http3::ErrorCode::InternalError.code());
+    }
+
     /// ストリームデータを処理してイベントを返す
     pub(crate) fn process_stream_data(
         &mut self,
@@ -94,20 +106,17 @@ impl ServerConnectionState {
     }
 
     /// レスポンスを準備する
+    ///
+    /// ボディは所有権ごと受け取り、`send_body_vec` でコピーせずに送信バッファへ積む。
     pub(crate) fn prepare_response(
         &mut self,
         stream_id: u64,
         headers: &[Header],
-        body: &[u8],
+        body: Vec<u8>,
     ) -> crate::Result<()> {
         self.h3_conn.send_response(stream_id, headers, false)?;
-        self.h3_conn.send_body(stream_id, body, true)?;
+        self.h3_conn.send_body_vec(stream_id, body, true)?;
         Ok(())
-    }
-
-    /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
-        self.h3_conn.take_stream_data(stream_id)
     }
 
     /// RESET_STREAM 受信を sans-I/O 層に通知し、生成されたイベントを返す
@@ -232,6 +241,18 @@ impl ClientConnectionState {
         result
     }
 
+    /// 送信に失敗したストリームの H3 層の未送信データを破棄する
+    ///
+    /// QUIC からの STOP_SENDING 受信時と同じ扱いで、送信方向を閉じて送信バッファを
+    /// 破棄する。RESET_STREAM の送出は呼び出し側 (SendStreamGuard) が行う。
+    /// 通常のストリームでは `Event::StopSending` を、WebTransport の CONNECT
+    /// ストリームではセッション終了イベントを生成する。
+    pub(crate) fn discard_stream(&mut self, stream_id: u64) {
+        let _ = self
+            .h3_conn
+            .stop_sending(stream_id, shiguredo_http3::ErrorCode::InternalError.code());
+    }
+
     /// リクエストを送信する
     pub(crate) fn send_request(&mut self, headers: &[Header], fin: bool) -> crate::Result<u64> {
         let stream_id = self.h3_conn.send_request(headers, fin)?;
@@ -266,11 +287,6 @@ impl ClientConnectionState {
     /// 内部キューの全イベントをドレインして返す
     pub(crate) fn drain_events(&mut self) -> crate::Result<Vec<Event>> {
         Ok(self.h3_conn.drain_events()?)
-    }
-
-    /// ストリームの送信データを取得する
-    pub(crate) fn get_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
-        self.h3_conn.take_stream_data(stream_id)
     }
 
     /// RESET_STREAM 受信を sans-I/O 層に通知し、生成されたイベントを返す
@@ -441,7 +457,7 @@ mod tests {
 
     /// クライアント: リクエスト送信でリクエストデータと FIN が生成される
     #[test]
-    fn test_client_send_request_generates_qpack_data() {
+    fn test_client_send_request_generates_request_data_and_fin() {
         let mut state = ClientConnectionState::new(H3Settings::default());
         state
             .init_h3_streams(2, 6, 10)
@@ -457,15 +473,18 @@ mod tests {
             .send_request(&headers, true)
             .expect("テスト用のリクエスト送信に成功すること");
 
-        // リクエスト本体も取得できる (取得後に FIN が交付される)
-        let (_, fin) = state
-            .get_stream_data(stream_id)
-            .expect("送信データがあること");
-        assert!(!fin, "データ取得時点では FIN ではないこと");
-        let (_, fin) = state
-            .get_stream_data(stream_id)
-            .expect("追加要求で FIN が交付されること");
-        assert!(fin, "追加取得で FIN が交付されること");
+        // リクエスト本体のチャンクをすべて取得できる (最後に FIN が交付される)
+        let mut data_len = 0;
+        let mut fin = false;
+        while let Some((data, chunk_fin)) = state.h3_conn.take_stream_data(stream_id) {
+            data_len += data.len();
+            fin = chunk_fin;
+            if fin {
+                break;
+            }
+        }
+        assert!(data_len > 0, "リクエストデータが取得できること");
+        assert!(fin, "取得ループの最後で FIN が交付されること");
     }
 
     /// レスポンス準備でサーバーがヘッダー・ボディをリクエストストリームに出力する
@@ -493,7 +512,7 @@ mod tests {
 
         // リクエストデータ (HEADERS + FIN 交付) をサーバーへ feed する
         let mut request_data = Vec::new();
-        while let Some((data, fin)) = client.get_stream_data(stream_id) {
+        while let Some((data, fin)) = client.h3_conn.take_stream_data(stream_id) {
             request_data.extend_from_slice(&data);
             if fin {
                 break;
@@ -507,18 +526,20 @@ mod tests {
         let response =
             vec![Header::new(b":status", b"200").expect("テスト用のヘッダーに成功すること")];
         state
-            .prepare_response(stream_id, &response, b"hello")
+            .prepare_response(stream_id, &response, b"hello".to_vec())
             .expect("テスト用のレスポンス準備に成功すること");
 
-        let (data, fin) = state
-            .get_stream_data(stream_id)
-            .expect("送信データがあること");
-        assert!(!data.is_empty(), "レスポンスデータが生成されること");
-        assert!(!fin, "データ取得時点では FIN ではないこと");
-        let (_, fin) = state
-            .get_stream_data(stream_id)
-            .expect("追加要求で FIN が交付されること");
-        assert!(fin, "追加取得で FIN が交付されること");
+        let mut data_len = 0;
+        let mut fin = false;
+        while let Some((data, chunk_fin)) = state.h3_conn.take_stream_data(stream_id) {
+            data_len += data.len();
+            fin = chunk_fin;
+            if fin {
+                break;
+            }
+        }
+        assert!(data_len > 0, "レスポンスデータが生成されること");
+        assert!(fin, "取得ループの最後で FIN が交付されること");
     }
 
     /// ストリームデータの feed エラーが透過される

@@ -83,7 +83,7 @@ impl ControlStreamSend {
             frame::encode_frame(&mut buf[1..], &frame).expect("encoded_frame_len validated above");
         debug_assert_eq!(written, frame_len);
 
-        self.send_buf.push(&buf);
+        self.send_buf.push_vec(buf);
         self.send_state = ControlSendState::Ready;
     }
 
@@ -106,16 +106,29 @@ impl ControlStreamSend {
             frame::encode_frame(&mut buf, &frame).expect("encoded_frame_len validated above");
         debug_assert_eq!(written, frame_len);
 
-        self.send_buf.push(&buf);
+        self.send_buf.push_vec(buf);
         Ok(())
     }
 
-    /// 送信データを取得
+    /// 先頭チャンクの未消費データを取得
+    ///
+    /// 返却単位は先頭チャンクだけであり、後続のチャンクは `consume_data` で
+    /// 先頭チャンクを消費した後に取得できる。
     pub fn get_data(&self) -> &[u8] {
         self.send_buf.peek()
     }
 
+    /// 先頭チャンクを所有権ごと取得
+    ///
+    /// 未消費の先頭チャンクがなければ空の `Vec` を返す。送信データはチャンク単位で
+    /// 保持されるため、制御ストリームのフレームは呼び出し側がチャンクを順に取り出す。
+    pub fn take_data(&mut self) -> Vec<u8> {
+        self.send_buf.take()
+    }
+
     /// 送信データを消費
+    ///
+    /// `len` が先頭チャンクの未消費長を超える場合は、後続のチャンクも順に消費する。
     pub fn consume_data(&mut self, len: usize) {
         self.send_buf.consume(len);
     }

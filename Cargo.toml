@@ -31,7 +31,20 @@ rust-version = "1.95"
 # 本ライブラリ (workspace ルートを参照)
 shiguredo_http3 = { path = "." }
 
+[[bench]]
+name = "stream_take"
+harness = false
+
+[[bench]]
+name = "stream_send"
+harness = false
+
 [dependencies]
+
+[dev-dependencies]
+
+# 送信バッファと送信経路の性能計測に使用する
+criterion = "0.8"
 
 [features]
 

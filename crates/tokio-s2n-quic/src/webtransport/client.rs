@@ -170,7 +170,7 @@ impl WtClient {
         }
 
         // Sans I/O で CONNECT リクエストをエンコード
-        let request_data = {
+        {
             let mut s = state.lock().expect("mutex should not be poisoned");
 
             let connect_req = ConnectRequest::new("https", &config.server_name, path)
@@ -183,19 +183,28 @@ impl WtClient {
                     "unexpected CONNECT stream id: expected {connect_stream_id}, got {h3_stream_id}"
                 )));
             }
-
-            // CONNECT リクエストは fin=false のため、データのみを取得する
-            // (fin 交付は発生しない)
-            s.get_stream_data(h3_stream_id)
-                .map(|(data, _fin)| data)
-                .unwrap_or_default()
-        };
+        }
 
         // CONNECT リクエスト送信 (fin=false: セッション中ストリームを開いたままにする)
-        send_stream
-            .send(Bytes::from(request_data))
-            .await
-            .map_err(crate::Error::transport)?;
+        // 送信バッファのチャンクを 1 つずつ送る。CONNECT リクエストは fin=false の
+        // ため FIN は交付されず、データがなくなった時点で送信が終わる。
+        crate::internal::send_stream_chunks(
+            &mut send_stream,
+            || {
+                state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .h3_conn
+                    .take_stream_data(connect_stream_id)
+            },
+            || {
+                state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .discard_stream(connect_stream_id);
+            },
+        )
+        .await?;
 
         // CONNECT レスポンスを待つ
         //

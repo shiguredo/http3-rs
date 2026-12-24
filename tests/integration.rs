@@ -4,6 +4,11 @@ use shiguredo_http3::{
     ClientConnection, Event, Header, QpackEncoder, ServerConnection, Settings, VarInt,
 };
 
+#[path = "helpers/stream_data.rs"]
+mod stream_data;
+
+use stream_data::take_all_stream_data;
+
 fn vi(value: u64) -> VarInt {
     VarInt::new(value).expect("test must succeed")
 }
@@ -24,10 +29,12 @@ fn test_client_server_exchange() -> Result<(), Box<dyn std::error::Error>> {
     // === Phase 1: 制御ストリームの SETTINGS 交換 ===
 
     // クライアントの制御ストリームデータを取得
-    let (client_ctrl_data, _) = client.take_stream_data(2).expect("test must succeed");
+    let (client_ctrl_data, client_ctrl_fin) = take_all_stream_data(|| client.take_stream_data(2));
+    assert!(!client_ctrl_fin, "制御ストリームに FIN はないこと");
 
     // サーバーの制御ストリームデータを取得
-    let (server_ctrl_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (server_ctrl_data, server_ctrl_fin) = take_all_stream_data(|| server.take_stream_data(3));
+    assert!(!server_ctrl_fin, "制御ストリームに FIN はないこと");
 
     // 制御ストリームデータを相互に送信
     server.feed_stream(2, &client_ctrl_data, false)?;
@@ -54,17 +61,12 @@ fn test_client_server_exchange() -> Result<(), Box<dyn std::error::Error>> {
     let stream_id = client.send_request(&request_headers, true)?;
     assert_eq!(stream_id, 0); // 最初のクライアント双方向ストリーム
 
-    // リクエストデータを取得
-    let (request_data, _request_fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-
-    // データ消費後、FIN を確認
-    let fin_check = client.get_stream_data(stream_id);
-    assert!(fin_check.is_none() || fin_check.expect("test must succeed").1); // データなし or FIN=true
+    // リクエストデータを FIN 交付まで取得
+    let (request_data, request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(request_fin, "リクエスト送信で FIN が交付されること");
 
     // サーバーがリクエストを受信
-    server.feed_stream(stream_id, &request_data, true)?;
+    server.feed_stream(stream_id, &request_data, request_fin)?;
 
     // サーバー側でヘッダーイベントを確認
     let mut received_headers = Vec::new();
@@ -116,13 +118,12 @@ fn test_client_server_exchange() -> Result<(), Box<dyn std::error::Error>> {
     server.send_response(stream_id, &response_headers, false)?;
     server.send_body(stream_id, b"Hello, World!", true)?;
 
-    // レスポンスデータを取得
-    let (response_data, _response_fin) = server
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
+    // レスポンスデータを FIN 交付まで取得
+    let (response_data, response_fin) = take_all_stream_data(|| server.take_stream_data(stream_id));
+    assert!(response_fin, "レスポンス送信で FIN が交付されること");
 
     // クライアントがレスポンスを受信
-    client.feed_stream(stream_id, &response_data, true)?;
+    client.feed_stream(stream_id, &response_data, response_fin)?;
 
     // クライアント側でレスポンスイベントを確認
     let mut response_headers_received = Vec::new();
@@ -165,8 +166,8 @@ fn test_goaway_exchange() -> Result<(), Box<dyn std::error::Error>> {
     server.set_control_stream_id(3)?;
 
     // 制御ストリームを交換
-    let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+    let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
+    let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
     server.feed_stream(2, &client_ctrl, false)?;
     client.feed_stream(3, &server_ctrl, false)?;
@@ -179,7 +180,7 @@ fn test_goaway_exchange() -> Result<(), Box<dyn std::error::Error>> {
     server.send_goaway(vi(0))?;
 
     // GOAWAY データを取得して送信
-    let (goaway_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (goaway_data, _) = take_all_stream_data(|| server.take_stream_data(3));
 
     client.feed_stream(3, &goaway_data, false)?;
 
@@ -225,8 +226,8 @@ fn test_multiple_requests() -> Result<(), Box<dyn std::error::Error>> {
     server.set_control_stream_id(3)?;
 
     // 制御ストリームを交換
-    let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+    let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
+    let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
     server.feed_stream(2, &client_ctrl, false)?;
     client.feed_stream(3, &server_ctrl, false)?;
@@ -257,17 +258,15 @@ fn test_multiple_requests() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(stream_id1, 0);
     assert_eq!(stream_id2, 4);
 
-    // リクエストデータを取得
-    let (data1, _) = client
-        .take_stream_data(stream_id1)
-        .expect("test must succeed");
-    let (data2, _) = client
-        .take_stream_data(stream_id2)
-        .expect("test must succeed");
+    // リクエストデータを FIN 交付まで取得
+    let (data1, fin1) = take_all_stream_data(|| client.take_stream_data(stream_id1));
+    let (data2, fin2) = take_all_stream_data(|| client.take_stream_data(stream_id2));
+    assert!(fin1, "リクエスト 1 で FIN が交付されること");
+    assert!(fin2, "リクエスト 2 で FIN が交付されること");
 
     // サーバーに送信
-    server.feed_stream(stream_id1, &data1, true)?;
-    server.feed_stream(stream_id2, &data2, true)?;
+    server.feed_stream(stream_id1, &data1, fin1)?;
+    server.feed_stream(stream_id2, &data2, fin2)?;
 
     // 両方のリクエストが受信されたことを確認
     let mut stream_ids = Vec::new();
@@ -313,8 +312,8 @@ fn test_never_indexed_header_is_propagated_and_not_indexed_on_reencode()
     client.set_control_stream_id(2)?;
     server.set_control_stream_id(3)?;
 
-    let (client_ctrl_data, _) = client.take_stream_data(2).expect("test must succeed");
-    let (server_ctrl_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (client_ctrl_data, _) = take_all_stream_data(|| client.take_stream_data(2));
+    let (server_ctrl_data, _) = take_all_stream_data(|| server.take_stream_data(3));
     server.feed_stream(2, &client_ctrl_data, false)?;
     client.feed_stream(3, &server_ctrl_data, false)?;
     let _ = client.poll_event()?;
@@ -332,10 +331,9 @@ fn test_never_indexed_header_is_propagated_and_not_indexed_on_reencode()
             .with_never_indexed(true),
     ];
     let stream_id = client.send_request(&request_headers, true)?;
-    let (request_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    server.feed_stream(stream_id, &request_data, true)?;
+    let (request_data, request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(request_fin, "リクエスト送信で FIN が交付されること");
+    server.feed_stream(stream_id, &request_data, request_fin)?;
 
     // サーバー側の Event::Header で N ビットが保持されていること。
     let mut never_indexed_headers = Vec::new();

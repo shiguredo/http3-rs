@@ -393,7 +393,7 @@ impl WtSessionRequest {
         let response_headers = ConnectResponse::new(200).to_headers()?;
 
         // Sans I/O でレスポンスをエンコード
-        let (data, fin) = {
+        {
             let mut s = self.state.lock().expect("mutex should not be poisoned");
             if let Err(e) = s
                 .h3_conn
@@ -408,32 +408,29 @@ impl WtSessionRequest {
                 crate::internal::reset_stream_on_stream_error(&mut self.send_stream, &err);
                 return Err(err);
             }
-
-            // エンコード済みデータを取得 (fin=false のためデータのみ)
-            // fin=true を交付する場合に備えて fin 受領で break し finish() すること
-            let mut buf = Vec::new();
-            let mut fin = false;
-            while let Some((chunk, f)) = s.get_stream_data(self.stream_id) {
-                buf.extend_from_slice(&chunk);
-                fin = f;
-                if fin {
-                    break;
-                }
-            }
-            (buf, fin)
-        };
-
-        // レスポンスを送信
-        let mut send_stream = self.send_stream;
-        send_stream
-            .send(Bytes::from(data))
-            .await
-            .map_err(crate::Error::transport)?;
-
-        // FIN 交付を受領した場合のみ finish() する
-        if fin {
-            send_stream.finish().map_err(crate::Error::transport)?;
         }
+
+        // レスポンスを送信。送信バッファのチャンクを 1 つずつ送る。
+        // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
+        // 送信方向クローズがメッセージ終端を表すことは RFC 9114 Section 4.1 が定める。
+        let mut send_stream = self.send_stream;
+        crate::internal::send_stream_chunks(
+            &mut send_stream,
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .h3_conn
+                    .take_stream_data(self.stream_id)
+            },
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .discard_stream(self.stream_id);
+            },
+        )
+        .await?;
 
         // send_response の内部で establish_wt_session_server が走り、
         // 楽観的にバッファされていた WT_CLOSE_SESSION やフロー制御カプセルが
@@ -576,31 +573,30 @@ async fn send_reject_response(
 ) -> crate::Result<()> {
     let response_headers = ConnectResponse::new(status).to_headers()?;
 
-    let (data, fin) = {
+    {
         let mut s = state.lock().expect("mutex should not be poisoned");
         s.h3_conn
             .send_response(stream_id, &response_headers, true)?;
-        // FIN 交付までデータをドレインする (send_response の fin=true 指定に対応)
-        let mut buf = Vec::new();
-        let mut fin = false;
-        while let Some((chunk, f)) = s.get_stream_data(stream_id) {
-            buf.extend_from_slice(&chunk);
-            fin = f;
-            if fin {
-                break;
-            }
-        }
-        (buf, fin)
-    };
-
-    send_stream
-        .send(Bytes::from(data))
-        .await
-        .map_err(crate::Error::transport)?;
-
-    if fin {
-        send_stream.finish().map_err(crate::Error::transport)?;
     }
+
+    // 拒否レスポンスの FIN 交付まで、送信バッファのチャンクを 1 つずつ送る。
+    crate::internal::send_stream_chunks(
+        send_stream,
+        || {
+            state
+                .lock()
+                .expect("mutex should not be poisoned")
+                .h3_conn
+                .take_stream_data(stream_id)
+        },
+        || {
+            state
+                .lock()
+                .expect("mutex should not be poisoned")
+                .discard_stream(stream_id);
+        },
+    )
+    .await?;
 
     Ok(())
 }
