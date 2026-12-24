@@ -54,17 +54,22 @@ pub const DEFAULT_MAX_ENCODER_STREAM_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 /// RFC 9204 Section 2.2.1 はブロック中のデータをフロー制御ウィンドウに残すことを
 /// 推奨するが、実装が無制限に保持するとメモリ枯渇につながる。接続層はブロック中の
 /// ストリームの受信バッファがこの値を超えたら接続エラー
-/// (`QPACK_DECOMPRESSION_FAILED`) で拒否する (RFC 9204 Section 7.4)。
+/// (`QPACK_DECOMPRESSION_FAILED`) で拒否する。これはメモリを守るための実装独自の
+/// リソース上限であり、RFC 9204 Section 7.4 の実装上限 (リクエストストリームでは
+/// ストリームエラー) の対象ではない。
 pub const DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// エンコード済みフィールドセクション長の既定上限 (バイト)
 ///
-/// RFC 9204 Section 7.4 は、実装がエンコード済みフィールドセクションの長さに
-/// 上限を設けることを求めている。デコーダーは復号を始める前に `data.len()` を
-/// 検査し、上限を超えた場合は
+/// RFC 9204 Section 7.4 は整数値・整数エンコード長・文字列長の上限を実装に求めて
+/// いる。本実装はそれに加えて encoded field section 全体の長さにも実装独自の上限を
+/// 設ける。デコーダーは復号を始める前に `data.len()` を検査し、上限を超えた場合は
 /// [`QpackError::EncodedFieldSectionTooLarge`](crate::error::QpackError::EncodedFieldSectionTooLarge)
-/// で拒否する。Huffman 復号後の展開は最大でも約 1.6 倍のため、この上限で
-/// 復号に使うメモリの上限も抑えられる。
+/// で拒否する。リクエストストリームでは `QPACK_DECOMPRESSION_FAILED` のストリーム
+/// エラーとして扱う (RFC 9204 Section 7.4)。制御ストリームでは接続エラーとして
+/// 拒否する。
+/// Huffman 復号後の展開は最大でも約 1.6 倍のため、この上限で復号に使うメモリの
+/// 上限も抑えられる。
 pub const DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE: usize = 16 * 1024 * 1024;
 
 /// QPACK 文字列長の既定上限 (バイト)
@@ -73,6 +78,8 @@ pub const DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE: usize = 16 * 1024 * 1024;
 /// デコーダーは宣言された長さと Huffman 復号後の上界
 /// (`(8 * length) / 5 + 1`) を復号・確保の前に検査し、上限を超えた場合は
 /// [`QpackError::StringTooLong`](crate::error::QpackError::StringTooLong) で拒否する。
+/// 位置が有効な HEADERS / Trailers では `QPACK_DECOMPRESSION_FAILED` のストリーム
+/// エラーとして扱う (RFC 9204 Section 7.4)。
 pub const DEFAULT_MAX_QPACK_STRING_LENGTH: usize = 16 * 1024 * 1024;
 
 pub use decoder::{DecodeOutput, Decoder, DynamicDecoder};

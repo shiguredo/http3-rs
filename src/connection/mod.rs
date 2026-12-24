@@ -55,7 +55,7 @@ use wt_types::{WtSession, WtSessionState};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::error::{Error, ErrorCode};
+use crate::error::{Error, ErrorCode, QpackError};
 use crate::event::{Event, WebTransportEvent};
 use crate::limits::Limits;
 use crate::qpack::{
@@ -577,8 +577,11 @@ impl Connection {
     ///
     /// HEADERS / Trailers のペイロードは、フレームデコーダーが `Vec` へ
     /// コピーする前にこの上限と比較される。超えた場合は
-    /// `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
-    /// (RFC 9204 Section 7.4)。
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラーになる
+    /// (RFC 9204 Section 7.4)。`poll_event` / `drain_events` 経由では
+    /// `StreamErrorWithId` として返る。
+    /// 不正な位置の HEADERS は上限検査より先に `H3_FRAME_UNEXPECTED` の接続
+    /// エラーになる (RFC 9114 Section 4.1 / 4.4)。
     ///
     /// 既に作成済みのリクエストストリームにも即座に反映する。
     /// 既定値は [`crate::limits::DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
@@ -599,8 +602,11 @@ impl Connection {
     /// QPACK の文字列長の実装上限を設定する
     ///
     /// 宣言された文字列長と Huffman 復号後の出力長の上界が上限を超える
-    /// フィールドセクションは `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
-    /// (RFC 9204 Section 7.4)。
+    /// フィールドセクションは `QPACK_DECOMPRESSION_FAILED` のストリームエラーに
+    /// なる (RFC 9204 Section 7.4)。`poll_event` / `drain_events` 経由では
+    /// `StreamErrorWithId` として返る。
+    /// 不正な位置の HEADERS は上限検査より先に `H3_FRAME_UNEXPECTED` の接続
+    /// エラーになる (RFC 9114 Section 4.1 / 4.4)。
     ///
     /// 既定値は [`crate::limits::DEFAULT_MAX_QPACK_STRING_LENGTH`]。
     pub fn set_max_qpack_string_length(&mut self, size: usize) {
@@ -721,6 +727,13 @@ impl Connection {
     /// 本メソッドが接続エラー (具体的事由を返す) を返した場合、エラー状態を記録し
     /// 以後の呼び出しは同じエラーを返す。エラー後の `Connection` は破棄すること
     /// (RFC 9114 Section 8.1)。
+    ///
+    /// 位置が有効な HEADERS / Trailers の QPACK 実装上限超過や malformed な
+    /// メッセージでは [`Error::StreamError`] を返す。接続は維持されるため、
+    /// 呼び出し側は対象ストリームを `stream_reset` で破棄して処理を継続すること
+    /// (RFC 9204 Section 7.4 / RFC 9114 Section 4.1.2)。不正な位置の HEADERS は
+    /// 上限検査より先に `H3_FRAME_UNEXPECTED` の接続エラーになる
+    /// (RFC 9114 Section 4.1 / 4.4)。
     pub fn feed_stream(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
         if let Some(ref err) = self.error {
             return Err(err.clone());
@@ -1274,6 +1287,7 @@ impl Connection {
     /// `blocked_by_ricnt` に残り、次回の `poll_event` / `drain_events` で処理される。
     /// エラーになったストリームのエントリは再登録せず、そのストリームについて
     /// 既にイベントキューへ積まれた HTTP メッセージのイベントは除去する。
+    /// あわせて、エラーになったストリームのブロック状態を解除する。
     /// エラーは `StreamErrorWithId` として返す。接続エラーは即座に返す。
     /// 解除後の content-length 検証は `process_stream_frames` の StreamEnd 経路で行う。
     fn retry_blocked_streams(&mut self) -> Result<(), Error> {
@@ -1314,7 +1328,13 @@ impl Connection {
                 continue;
             };
 
-            match self.decode_qpack_field_section(&encoded)? {
+            // デコードが失敗したら対象ストリームのブロック状態を解除してから返す。
+            // ストリームエラーはストリーム ID 付きに変換し、接続エラーはそのまま返す。
+            let decoded = self
+                .decode_qpack_field_section(&encoded)
+                .inspect_err(|_| self.clear_qpack_blocked(stream_id))
+                .map_err(|error| self.stream_error_with_id(stream_id, error))?;
+            match decoded {
                 DecodeOutput::Decoded(headers) => {
                     // ブロック解除: フラグをクリアする
                     if let Some(stream) = self.streams.get_mut(&stream_id) {
@@ -1684,8 +1704,9 @@ impl Connection {
         });
 
         // QPACK ブロック中のストリームはデータを内部バッファに保持する。
-        // 追記前に上限を検査し、上限を超えるメモリを確保しない
-        // (RFC 9204 Section 7.4)。
+        // 追記前に実装独自のリソース上限を検査し、上限を超えるメモリを確保しない
+        // (RFC 9204 Section 2.2.1 の SHOULD とメモリ枯渇への考慮に基づく上限であり、
+        // Section 7.4 の実装上限ではない)。
         self.check_qpack_blocked_buffer_limit(stream_id, data.len())?;
 
         // まずデータを受信 (ストリームの内部バッファに追加)
@@ -1714,9 +1735,13 @@ impl Connection {
     /// QPACK ブロック中の受信バッファ上限を検査する
     ///
     /// ブロック中はフレーム解析を停止するため、受信データはストリームの内部
-    /// バッファに溜まり続ける。上限を超えたら `QPACK_DECOMPRESSION_FAILED` で
-    /// 接続を閉じる (RFC 9204 Section 7.4)。`additional` はこれから追記する
-    /// バイト数であり、追記前に検査することで上限を超える確保を避ける。
+    /// バッファに溜まり続ける。RFC 9204 Section 2.2.1 はブロック中のデータを
+    /// フロー制御ウィンドウに残すことを SHOULD とし、フロー制御を早く解放すると
+    /// メモリ枯渇攻撃に脆弱になることを示す。本実装は実装独自のリソース上限を
+    /// 設けており、上限を超えたら `QPACK_DECOMPRESSION_FAILED` の接続エラーで
+    /// 閉じる。これは RFC 9204 Section 7.4 の実装上限 (リクエストストリームでは
+    /// ストリームエラー) の対象ではない。`additional` はこれから追記するバイト数で
+    /// あり、追記前に検査することで上限を超える確保を避ける。
     fn check_qpack_blocked_buffer_limit(
         &self,
         stream_id: u64,
@@ -1735,29 +1760,25 @@ impl Connection {
         Ok(())
     }
 
-    /// QPACK デコード前のエンコード済みフィールドセクション長を検査する
-    ///
-    /// HEADERS / Trailers フレームのペイロードは、QPACK デコード前にフレーム
-    /// デコーダーが `Vec` へコピーする。デコード関数も先頭で同じ上限を検査するが、
-    /// 接続層でも接続エラーとして早期に拒否する (RFC 9204 Section 7.4)。
-    fn check_encoded_field_section_size(&self, encoded: &[u8]) -> Result<(), Error> {
-        if encoded.len() > self.qpack_dynamic_decoder.max_encoded_field_section_size() {
-            return Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed));
-        }
-        Ok(())
-    }
-
-    /// QPACK フィールドセクションをデコードし、失敗を接続エラーに分類する
+    /// QPACK フィールドセクションをデコードし、失敗を接続エラーまたはストリームエラーに分類する
     ///
     /// 不正なフィールドセクション、削除済みエントリや Required Insert Count
-    /// 以上の絶対インデックスの参照、実装上限超過は `QPACK_DECOMPRESSION_FAILED`
-    /// の接続エラーとして扱う (RFC 9204 Section 2.2.3 / 3.1 / 4.5.1.1 / 7.4)。
-    /// `Error::Qpack` のまま返すと `remember_connection_error` に記録されず、
-    /// 接続が回復不能な状態になったことを統合層へ伝えられない。
+    /// 以上の絶対インデックスの参照、不正なエンコードは `QPACK_DECOMPRESSION_FAILED`
+    /// の接続エラーとして扱う (RFC 9204 Section 2.2.3 / 3.1 / 4.5.1.1)。
+    /// 実装上限超過 (encoded field section 長と文字列長) は、リクエストストリーム
+    /// では `QPACK_DECOMPRESSION_FAILED` のストリームエラーとして返す
+    /// (RFC 9204 Section 7.4)。`Error::Qpack` のまま返すと
+    /// `remember_connection_error` に記録されず、接続が回復不能な状態になった
+    /// ことを統合層へ伝えられない。
     fn decode_qpack_field_section(&mut self, encoded: &[u8]) -> Result<DecodeOutput, Error> {
         self.qpack_dynamic_decoder
             .decode(encoded)
-            .map_err(|_| Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+            .map_err(|e| match e {
+                QpackError::EncodedFieldSectionTooLarge | QpackError::StringTooLong => {
+                    Error::StreamError(ErrorCode::QpackDecompressionFailed)
+                }
+                _ => Error::ConnectionError(ErrorCode::QpackDecompressionFailed),
+            })
     }
 
     /// ストリームのフレームを処理する
@@ -1782,7 +1803,6 @@ impl Connection {
             match received {
                 RawReceivedData::Headers(encoded) => {
                     let is_trailer = false;
-                    self.check_encoded_field_section_size(&encoded)?;
 
                     match self.decode_qpack_field_section(&encoded)? {
                         DecodeOutput::Decoded(headers) => {
@@ -1810,7 +1830,6 @@ impl Connection {
                 }
                 RawReceivedData::Trailers(encoded) => {
                     let is_trailer = true;
-                    self.check_encoded_field_section_size(&encoded)?;
                     match self.decode_qpack_field_section(&encoded)? {
                         DecodeOutput::Decoded(headers) => {
                             self.emit_header_events(stream_id, headers, is_trailer)?;
@@ -2695,11 +2714,12 @@ impl Connection {
 
     /// QPACK ブロック状態と `blocked_by_ricnt` エントリをクリアする
     ///
-    /// `streams` から除去するストリームに対して呼ぶ。ブロック中ストリームの
-    /// ricnt エントリが残ると、`blocked_by_ricnt` の上限チェック
-    /// (QPACK_DECOMPRESSION_FAILED 接続エラー) にカウントされ続けるため除去する。
-    /// STOP_SENDING は送信方向だけを止め、受信方向は開いたままなので、
-    /// ストリームを除去しない限りブロック状態を保持する。
+    /// `streams` から除去するストリームと、ブロック解除のデコードがエラーを返した
+    /// ストリームに対して呼ぶ。ブロック中ストリームの ricnt エントリが残ると、
+    /// `blocked_by_ricnt` の上限チェック (QPACK_DECOMPRESSION_FAILED 接続エラー) に
+    /// カウントされ続けるため除去する。ストリームエラー時はストリームを残したまま
+    /// ブロック状態だけを解除する。接続エラー時も `qpack_blocked_header` と
+    /// `blocked_by_ricnt` の不整合を残さないため解除する。
     fn clear_qpack_blocked(&mut self, stream_id: u64) {
         if let Some(stream) = self.streams.get(&stream_id)
             && stream.is_qpack_blocked()
@@ -3558,6 +3578,357 @@ mod tests {
             events.len(),
             2,
             "残ったイベントは他ストリームと WebTransport のイベントであること: {events:?}"
+        );
+    }
+
+    /// ブロック解除時の文字列長の上限超過が、対象ストリームの
+    /// `StreamErrorWithId` になり、対象のブロック状態だけが解除され、
+    /// 他のブロック中ストリームの処理が継続すること (RFC 9204 Section 7.4)。
+    #[test]
+    fn test_qpack_retry_string_limit_error_has_stream_id_and_continues() {
+        let mut conn = Connection::server(Settings::default());
+        conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
+        conn.qpack_dynamic_decoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        encoder.set_max_table_capacity(4096);
+        encoder.set_peer_max_blocked_streams(100);
+        encoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+        encoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        // 動的テーブル参照 (RIC=1) と 17 バイトのリテラル値を持つブロック済みヘッダー
+        let long_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/blocked").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-long", b"12345678901234567")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut long_buf = vec![0u8; 4096];
+        let long_len = encoder
+            .encode(&mut long_buf, &long_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "ブロックするヘッダーは動的テーブルを参照すること"
+        );
+        long_buf.truncate(long_len);
+
+        // 動的テーブル参照 (RIC=1) だけを持つ有効なヘッダー
+        let valid_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/ok").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut valid_buf = vec![0u8; 4096];
+        let valid_len = encoder
+            .encode(&mut valid_buf, &valid_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "有効なヘッダーも動的テーブルを参照すること"
+        );
+        valid_buf.truncate(valid_len);
+
+        let long_frame = build_raw_headers_frame(&long_buf);
+        conn.feed_stream(0, &long_frame, false)
+            .expect("ブロックする HEADERS の受信に成功すること");
+
+        let valid_frame = build_raw_headers_frame(&valid_buf);
+        conn.feed_stream(4, &valid_frame, false)
+            .expect("有効な HEADERS の受信に成功すること");
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 0)),
+            "ストリーム 0 がブロックされること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "ストリーム 4 がブロックされること"
+        );
+
+        // 解除前に文字列長の上限を 16 バイトへ下げる。直後の insert で両ストリームが
+        // 解除可能になる。ストリーム 4 のヘッダー名と値は 16 バイト以下に収まる
+        conn.set_max_qpack_string_length(16);
+        conn.qpack_dynamic_decoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        // poll_event 経由でブロック解除すると、ストリーム 0 は文字列長の上限超過で
+        // ストリームエラーになり、ストリーム 4 は解除可能なまま残る
+        let error = conn
+            .poll_event()
+            .expect_err("文字列長の上限超過はストリームエラーになること");
+        assert!(
+            matches!(
+                error,
+                Error::StreamErrorWithId {
+                    stream_id: 0,
+                    error_code: ErrorCode::QpackDecompressionFailed
+                }
+            ),
+            "ストリーム 0 の QPACK_DECOMPRESSION_FAILED になること: {error:?}"
+        );
+        assert!(
+            !conn.blocked_by_ricnt.contains(&(1, 0)),
+            "エラーになったストリーム 0 は blocked_by_ricnt から除去されること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "ストリーム 4 は blocked_by_ricnt に残ること"
+        );
+        assert!(
+            !conn
+                .streams
+                .get(&0)
+                .expect("ストリーム 0 が存在すること")
+                .is_qpack_blocked(),
+            "ストリーム 0 のブロック状態が解除されること"
+        );
+        assert!(
+            conn.streams
+                .get(&4)
+                .expect("ストリーム 4 が存在すること")
+                .is_qpack_blocked(),
+            "ストリーム 4 はブロック状態のまま残ること"
+        );
+        assert!(
+            conn.error.is_none(),
+            "ストリームエラーは接続エラー状態として記録されないこと"
+        );
+
+        // 契約どおり対象ストリームを stream_reset で破棄する
+        conn.stream_reset(0, ErrorCode::QpackDecompressionFailed.code(), 0)
+            .expect("エラー対象ストリームを破棄できること");
+        assert!(
+            !conn.streams.contains_key(&0),
+            "破棄後にストリーム 0 が除去されること"
+        );
+
+        // 次の drain_events でストリーム 4 が解除され、ヘッダーイベントを取得できる
+        let events = conn
+            .drain_events()
+            .expect("残りのブロック中ストリームを処理できること");
+        assert!(
+            conn.blocked_by_ricnt.is_empty(),
+            "解除されたストリームのエントリが残らないこと"
+        );
+        assert!(
+            !conn
+                .streams
+                .get(&4)
+                .expect("ストリーム 4 が存在すること")
+                .is_qpack_blocked(),
+            "ストリーム 4 のブロック状態が解除されること"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Header { stream_id: 4, name, .. } if name == b"x-test"
+            )),
+            "ストリーム 4 のヘッダーイベントが取得できること: {events:?}"
+        );
+    }
+
+    /// ブロック解除時の encoded field section 長の上限超過が、対象ストリームの
+    /// `StreamErrorWithId` になり、他のブロック中ストリームの処理が継続すること
+    /// (RFC 9204 Section 7.4)。
+    #[test]
+    fn test_qpack_retry_encoded_field_section_limit_error_has_stream_id_and_continues() {
+        let mut conn = Connection::server(Settings::default());
+        conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
+        conn.qpack_dynamic_decoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+
+        let mut encoder = DynamicEncoder::new().use_huffman(false);
+        encoder.set_max_table_capacity(4096);
+        encoder.set_peer_max_blocked_streams(100);
+        encoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+        encoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        // 動的テーブル参照 (RIC=1) と長い値のヘッダー (x-pad: 100 バイト) を持つ
+        // ブロック済みヘッダー
+        let long_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/blocked").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-pad", vec![b'p'; 100]).expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut long_buf = vec![0u8; 4096];
+        let long_len = encoder
+            .encode(&mut long_buf, &long_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "ブロックするヘッダーは動的テーブルを参照すること"
+        );
+        long_buf.truncate(long_len);
+
+        // 動的テーブル参照 (RIC=1) だけを持つ有効なヘッダー
+        let valid_headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/ok").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"localhost").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b"x-test", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let mut valid_buf = vec![0u8; 4096];
+        let valid_len = encoder
+            .encode(&mut valid_buf, &valid_headers, 0)
+            .expect("テスト用ヘッダーのエンコードに成功すること");
+        assert_eq!(
+            encoder.last_required_insert_count(),
+            1,
+            "有効なヘッダーも動的テーブルを参照すること"
+        );
+        valid_buf.truncate(valid_len);
+        assert!(
+            long_len > valid_len,
+            "ブロックするヘッダーの方が長いこと (long_len={long_len}, valid_len={valid_len})"
+        );
+
+        let long_frame = build_raw_headers_frame(&long_buf);
+        conn.feed_stream(0, &long_frame, false)
+            .expect("ブロックする HEADERS の受信に成功すること");
+
+        let valid_frame = build_raw_headers_frame(&valid_buf);
+        conn.feed_stream(4, &valid_frame, false)
+            .expect("有効な HEADERS の受信に成功すること");
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 0)),
+            "ストリーム 0 がブロックされること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "ストリーム 4 がブロックされること"
+        );
+
+        // 解除前に上限をストリーム 4 の長さまで下げ、ストリーム 0 だけを超えさせる
+        conn.set_max_qpack_encoded_field_section_size(valid_len);
+        conn.qpack_dynamic_decoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+
+        let error = conn
+            .poll_event()
+            .expect_err("encoded field section 長の上限超過はストリームエラーになること");
+        assert!(
+            matches!(
+                error,
+                Error::StreamErrorWithId {
+                    stream_id: 0,
+                    error_code: ErrorCode::QpackDecompressionFailed
+                }
+            ),
+            "ストリーム 0 の QPACK_DECOMPRESSION_FAILED になること: {error:?}"
+        );
+        assert!(
+            !conn.blocked_by_ricnt.contains(&(1, 0)),
+            "エラーになったストリーム 0 は blocked_by_ricnt から除去されること"
+        );
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 4)),
+            "ストリーム 4 は blocked_by_ricnt に残ること"
+        );
+        assert!(
+            !conn
+                .streams
+                .get(&0)
+                .expect("ストリーム 0 が存在すること")
+                .is_qpack_blocked(),
+            "ストリーム 0 のブロック状態が解除されること"
+        );
+        assert!(
+            conn.error.is_none(),
+            "ストリームエラーは接続エラー状態として記録されないこと"
+        );
+
+        // 契約どおり対象ストリームを stream_reset で破棄する
+        conn.stream_reset(0, ErrorCode::QpackDecompressionFailed.code(), 0)
+            .expect("エラー対象ストリームを破棄できること");
+        assert!(
+            !conn.streams.contains_key(&0),
+            "破棄後にストリーム 0 が除去されること"
+        );
+
+        let events = conn
+            .drain_events()
+            .expect("残りのブロック中ストリームを処理できること");
+        assert!(
+            conn.blocked_by_ricnt.is_empty(),
+            "解除されたストリームのエントリが残らないこと"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Header { stream_id: 4, name, .. } if name == b"x-test"
+            )),
+            "ストリーム 4 のヘッダーイベントが取得できること: {events:?}"
+        );
+    }
+
+    /// ブロック解除時の不正な参照は接続エラーのままであり、
+    /// ストリームエラーとして扱われないこと (RFC 9204 Section 3.1)。
+    #[test]
+    fn test_qpack_retry_invalid_reference_is_connection_error() {
+        let mut conn = Connection::server(Settings::default());
+        conn.qpack_dynamic_decoder.set_max_table_capacity(4096);
+        conn.qpack_dynamic_decoder
+            .set_table_capacity(4096)
+            .expect("テスト用容量の設定に成功すること");
+
+        // RIC=1 を要求する HEADERS で、静的テーブルの範囲外 (index 200) を参照する。
+        // RIC=1 のエンコード値は 2 (0x02)、Delta Base は 0 (0x00)、
+        // Indexed Field Line は T=1, index=200 (0xFF, 0x89, 0x01)。
+        let payload = [0x02, 0x00, 0xFF, 0x89, 0x01];
+        let frame = build_raw_headers_frame(&payload);
+        conn.feed_stream(0, &frame, false)
+            .expect("ブロックする HEADERS の受信に成功すること");
+        assert!(
+            conn.blocked_by_ricnt.contains(&(1, 0)),
+            "不正参照を含むヘッダーもまずブロックされること"
+        );
+
+        conn.qpack_dynamic_decoder
+            .insert(b"x-test".to_vec(), b"value".to_vec())
+            .expect("テスト用エントリの挿入に成功すること");
+        let error = conn
+            .poll_event()
+            .expect_err("不正参照は接続エラーになること");
+        assert!(
+            matches!(
+                error,
+                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+            ),
+            "不正参照は QPACK_DECOMPRESSION_FAILED の接続エラーであること: {error:?}"
+        );
+        assert!(conn.error.is_some(), "接続エラー状態が記録されること");
+        assert!(
+            !conn
+                .streams
+                .get(&0)
+                .expect("ストリーム 0 が存在すること")
+                .is_qpack_blocked(),
+            "接続エラーになったストリームのブロック状態が解除されること"
         );
     }
 
@@ -5265,6 +5636,21 @@ mod tests {
             crate::VarInt::new(qpack_len as u64).expect("qpack_len fits in VarInt"),
         );
         frame.extend_from_slice(&qpack_buf);
+        frame
+    }
+
+    /// HEADERS のペイロードから HEADERS フレームを構築するヘルパー
+    fn build_raw_headers_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8; 16];
+        let header_len = crate::frame::encode_frame_header(
+            &mut frame,
+            crate::VarInt::from_static(0x01),
+            crate::VarInt::new(payload.len() as u64)
+                .expect("テスト用ペイロード長が VarInt に収まること"),
+        )
+        .expect("テスト用 HEADERS フレームヘッダーを構築できること");
+        frame.truncate(header_len);
+        frame.extend_from_slice(payload);
         frame
     }
 
@@ -10212,10 +10598,10 @@ mod tests {
     }
 
     /// HEADERS フレームのペイロード長がデコーダーの上限を超える場合、
-    /// QPACK デコード前に `QPACK_DECOMPRESSION_FAILED` の接続エラーとして
-    /// 拒否されること。
+    /// QPACK デコード前に `QPACK_DECOMPRESSION_FAILED` のストリームエラーとして
+    /// 拒否され、接続が閉じないこと (RFC 9204 Section 7.4)。
     #[test]
-    fn test_qpack_encoded_field_section_size_limit_is_connection_error() {
+    fn test_qpack_encoded_field_section_size_limit_is_stream_error() {
         let mut conn = Connection::server(Settings::default());
         // テスト用に小さい上限へ変更する (既定値は 16 MiB)。
         conn.set_max_qpack_encoded_field_section_size(4);
@@ -10232,24 +10618,76 @@ mod tests {
             .feed_stream(0, &[0x01, 0x05, 0x00, 0x00, 0xd1, 0x00, 0x00], false)
             .expect_err("上限超過の HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
 
-        // 接続エラー状態になるため、後続の DATA は受理されない。
-        let err = conn
-            .feed_stream(0, &[0x00, 0x01, b'x'], false)
-            .expect_err("接続エラー後の DATA は拒否されること");
+        // 接続エラー状態にはならず、接続は維持される
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "接続エラー後の受信は同じ接続エラーで拒否されること: {err:?}"
+            conn.error.is_none(),
+            "ストリームエラーは接続エラー状態として記録されないこと"
         );
+
+        // 別ストリームの有効なリクエストは引き続き処理できる
+        // (上限 4 のままでは有効なリクエストも上限を超えるため、上限を戻す)
+        conn.set_max_qpack_encoded_field_section_size(1024);
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/after-limit").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let frame = build_headers_frame(&headers);
+        conn.feed_stream(4, &frame, false)
+            .expect("ストリームエラー後も別ストリームのリクエストを受理できること");
+        let events = conn
+            .drain_events()
+            .expect("テスト用イベントの取得に成功すること");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Header { stream_id: 4, .. })),
+            "別ストリームでヘッダーイベントが発行されること: {events:?}"
+        );
+    }
+
+    /// 不正な位置の HEADERS はペイロードが上限を超えていても、
+    /// H3_FRAME_UNEXPECTED の接続エラーになること (RFC 9114 Section 4.1)。
+    #[test]
+    fn test_oversized_headers_at_invalid_position_is_connection_error() {
+        let mut conn = Connection::server(Settings::default());
+        conn.set_max_qpack_encoded_field_section_size(1024);
+
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let frame = build_headers_frame(&headers);
+        conn.feed_stream(0, &frame, false)
+            .expect("HEADERS の受信に成功すること");
+
+        let trailers = vec![
+            Header::new(b"x-trailer", b"value").expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let frame = build_headers_frame(&trailers);
+        conn.feed_stream(0, &frame, false)
+            .expect("Trailers の受信に成功すること");
+
+        // 上限を超える HEADERS をトレーラー後に送る
+        let payload = vec![0u8; 1025];
+        let frame = build_raw_headers_frame(&payload);
+        let err = conn
+            .feed_stream(0, &frame, false)
+            .expect_err("トレーラー後の上限超過 HEADERS は拒否されること");
+        assert!(
+            matches!(err, Error::ConnectionError(ErrorCode::FrameUnexpected)),
+            "H3_FRAME_UNEXPECTED の接続エラーになること: {err:?}"
+        );
+        assert!(conn.error.is_some(), "接続エラー状態が記録されること");
     }
 
     /// QPACK の encoded field section 長の上限直下は受理し、超過は
@@ -10304,11 +10742,8 @@ mod tests {
             .feed_stream(0, &frame, false)
             .expect_err("上限を 1 バイト超える HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
         );
 
         // 既に作成済みのストリームにも上限の変更が反映されること
@@ -10320,18 +10755,15 @@ mod tests {
             .feed_stream(4, &frame[2..], false)
             .expect_err("作成後に上限を下げたストリームの HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
             "既存ストリームにも上限が反映されること: {err:?}"
         );
     }
 
     /// QPACK の文字列長の上限を超えるフィールドは
-    /// `QPACK_DECOMPRESSION_FAILED` で拒否されること。
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラーで拒否されること。
     #[test]
-    fn test_qpack_string_length_limit_is_connection_error() {
+    fn test_qpack_string_length_limit_is_stream_error() {
         let mut conn = Connection::server(Settings::default());
         conn.set_max_qpack_string_length(8);
         assert_eq!(
@@ -10357,11 +10789,35 @@ mod tests {
             .feed_stream(0, &frame, false)
             .expect_err("文字列長の上限を超える HEADERS は拒否されること");
         assert!(
-            matches!(
-                err,
-                Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
-            ),
-            "文字列長の上限超過は QPACK_DECOMPRESSION_FAILED であること: {err:?}"
+            matches!(err, Error::StreamError(ErrorCode::QpackDecompressionFailed)),
+            "文字列長の上限超過は QPACK_DECOMPRESSION_FAILED のストリームエラーであること: {err:?}"
+        );
+        assert!(
+            conn.error.is_none(),
+            "文字列長の上限超過は接続エラー状態として記録されないこと"
+        );
+
+        // 別ストリームの有効なリクエストは引き続き処理できる
+        // (文字列長の上限を 8 のままにすると通常のヘッダーも拒否され得るため戻す)
+        conn.set_max_qpack_string_length(1024);
+        let headers = vec![
+            Header::new(b":method", b"GET").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用ヘッダーの構築に成功すること"),
+            Header::new(b":authority", b"example.com")
+                .expect("テスト用ヘッダーの構築に成功すること"),
+        ];
+        let frame = build_headers_frame(&headers);
+        conn.feed_stream(4, &frame, false)
+            .expect("ストリームエラー後も別ストリームのリクエストを受理できること");
+        let events = conn
+            .drain_events()
+            .expect("テスト用イベントの取得に成功すること");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Header { stream_id: 4, .. })),
+            "別ストリームでヘッダーイベントが発行されること: {events:?}"
         );
     }
 

@@ -231,7 +231,10 @@ session.drain();
 `Error::StreamErrorWithId` は対象ストリーム ID を含みます。接続は継続するため、
 呼び出し側は返された `stream_id` と `error_code` で
 `stream_reset(stream_id, error_code.code(), 0)` を呼び、破棄後に再度
-`poll_event` / `drain_events` を呼び出してください。
+`poll_event` / `drain_events` を呼び出してください。`feed_stream` もリクエスト
+ストリームの QPACK 実装上限超過や malformed なメッセージで `Error::StreamError`
+を返す場合があり、その場合は呼び出し側が渡した `stream_id` を対象に
+`stream_reset` を呼びます。
 
 ### 未実装機能
 

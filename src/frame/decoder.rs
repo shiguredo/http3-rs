@@ -135,7 +135,8 @@ pub fn decode_frame(buf: &[u8]) -> Result<(Frame, usize), FrameDecodeError> {
 /// section である。`Vec` へコピーする前、QPACK の復号を始める前に
 /// `max_encoded_field_section_size` と比較し、超えている場合は
 /// [`FrameDecodeError::EncodedFieldSectionTooLarge`] を返す
-/// (RFC 9204 Section 7.4)。接続層はこれを `QPACK_DECOMPRESSION_FAILED`
+/// (RFC 9204 Section 7.4)。接続層はリクエストストリームでは
+/// `QPACK_DECOMPRESSION_FAILED` のストリームエラー、制御ストリームでは接続エラー
 /// として扱う。ペイロード長の確保は上限内に収まるため、上限超過の入力で
 /// 大きなメモリを確保しない。
 pub fn decode_frame_with_limit(

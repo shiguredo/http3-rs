@@ -39,15 +39,19 @@ pub struct Limits {
     /// QPACK の encoded field section 長の実装上限 (バイト)
     ///
     /// SETTINGS で通知する値ではなく、受信側が復号前に適用するローカルな
-    /// 実装上限 (RFC 9204 Section 7.4)。HEADERS / Trailers フレームの
-    /// ペイロードは、フレームデコーダーが `Vec` へコピーする前にこの上限を
-    /// 検査する。既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
+    /// 実装独自の上限である。HEADERS / Trailers フレームのペイロードは、
+    /// フレームデコーダーが `Vec` へコピーする前にこの上限を検査する。
+    /// リクエストストリームで上限を超えた場合は `QPACK_DECOMPRESSION_FAILED` の
+    /// ストリームエラーとして扱う (RFC 9204 Section 7.4)。
+    /// 既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
     pub max_qpack_encoded_field_section_size: usize,
     /// QPACK の文字列長の実装上限 (バイト)
     ///
     /// SETTINGS で通知する値ではなく、受信側が復号・確保の前に適用する
     /// ローカルな実装上限 (RFC 9204 Section 7.4)。宣言された文字列長と
-    /// Huffman 復号後の出力長の上界を検査する。既定値は
+    /// Huffman 復号後の出力長の上界を検査する。リクエストストリームで上限を
+    /// 超えた場合は `QPACK_DECOMPRESSION_FAILED` のストリームエラーとして扱う。
+    /// 既定値は
     /// [`DEFAULT_MAX_QPACK_STRING_LENGTH`]。
     pub max_qpack_string_length: usize,
 }
