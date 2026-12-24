@@ -105,14 +105,17 @@ pub struct RequestStream {
     /// QPACK ブロック中に保持する受信データの上限 (バイト)
     ///
     /// ブロック中はフレーム解析を停止するため、受信データは `recv_buf` に
-    /// 溜まり続ける。接続層はこの上限を超えたら接続エラーにする
-    /// (RFC 9204 Section 7.4)。既定値は
+    /// 溜まり続ける。接続層はこの上限を超えたら接続エラーにする。これは
+    /// メモリを守るための実装独自のリソース上限であり、RFC 9204 Section 7.4 の
+    /// 実装上限 (リクエストストリームではストリームエラー) の対象ではない
+    /// (RFC 9204 Section 2.2.1)。既定値は
     /// [`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`]。
     max_qpack_blocked_bytes: usize,
     /// HEADERS / Trailers の QPACK ペイロード長の上限 (バイト)
     ///
     /// フレームデコーダーがペイロードを `Vec` へコピーする前に検査する。
-    /// 上限を超えた場合は `QPACK_DECOMPRESSION_FAILED` の接続エラーになる
+    /// 位置が有効な HEADERS / Trailers で上限を超えた場合は
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラーになる
     /// (RFC 9204 Section 7.4)。既定値は
     /// [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。
     max_qpack_encoded_field_section_size: usize,
@@ -410,6 +413,12 @@ impl RequestStream {
     /// 受信完了 (`recv_state == Complete`) 後の HEADERS / DATA / TRAILERS は
     /// 接続層の FIN 前提に頼らず、この API 単体でも拒否する
     /// (RFC 9114 Section 4.1)。
+    ///
+    /// 位置が有効な HEADERS / Trailers の QPACK ペイロードが実装上限を超える場合は、
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラーを返す
+    /// (RFC 9204 Section 7.4)。接続は維持されるため、呼び出し側は対象ストリームを
+    /// 破棄すること。不正な位置の HEADERS は上限検査より先に `H3_FRAME_UNEXPECTED`
+    /// の接続エラーになる (RFC 9114 Section 4.1 / 4.4)。
     pub fn process_raw(&mut self) -> Result<Option<RawReceivedData>, Error> {
         loop {
             let data = self.recv_buf.peek();
@@ -490,6 +499,22 @@ impl RequestStream {
                 return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
             }
 
+            // HEADERS の位置検証はペイロードの上限検査より先に行う。上限超過を
+            // ストリームエラーにしても、不正なフレーム順序は接続エラーのままにする
+            // (RFC 9114 Section 4.1。CONNECT 本文中は Section 4.4)。
+            if header.frame_type().get() == FrameType::Headers as u64 {
+                match self.recv_state {
+                    RequestRecvState::Complete | RequestRecvState::TrailersReceived => {
+                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
+                    }
+                    RequestRecvState::ReceivingBody if self.is_connect => {
+                        // CONNECT 完了後は HEADERS 禁止 (RFC 9114 Section 4.4)
+                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
+                    }
+                    _ => {}
+                }
+            }
+
             // フレームをデコード
             //
             // HEADERS / Trailers のペイロードは QPACK の encoded field section
@@ -505,10 +530,10 @@ impl RequestStream {
                         crate::error::FrameDecodeError::ServerPushNotSupported(_) => {
                             Error::ConnectionError(ErrorCode::FrameUnexpected)
                         }
-                        // QPACK の実装上限超過は復号失敗として接続を閉じる
-                        // (RFC 9204 Section 7.4)。
+                        // リクエストストリームの QPACK 実装上限超過はストリーム
+                        // エラーにする (RFC 9204 Section 7.4)。
                         crate::error::FrameDecodeError::EncodedFieldSectionTooLarge => {
-                            Error::ConnectionError(ErrorCode::QpackDecompressionFailed)
+                            Error::StreamError(ErrorCode::QpackDecompressionFailed)
                         }
                         other => Error::FrameDecode(other),
                     })?;
@@ -520,20 +545,7 @@ impl RequestStream {
 
             match frame {
                 Frame::Headers(payload) => {
-                    // 受信完了後の HEADERS (トレーラーを含む) は不正
-                    // (RFC 9114 Section 4.1)
-                    if self.recv_state == RequestRecvState::Complete {
-                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
-                    }
-                    // トレーラー後の HEADERS は不正 (RFC 9114 Section 4.1)
-                    if self.recv_state == RequestRecvState::TrailersReceived {
-                        return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
-                    }
                     if self.recv_state == RequestRecvState::ReceivingBody {
-                        // CONNECT 完了後は HEADERS 禁止 (RFC 9114 Section 4.4)
-                        if self.is_connect {
-                            return Err(Error::ConnectionError(ErrorCode::FrameUnexpected));
-                        }
                         // 2 回目の HEADERS はトレーラー (RFC 9114 Section 4.1)
                         self.recv_state = RequestRecvState::TrailersReceived;
                         return Ok(Some(RawReceivedData::Trailers(
@@ -763,7 +775,8 @@ impl RequestStream {
     /// QPACK ブロック中に保持する受信データの上限 (バイト) を設定する
     ///
     /// 既定値は [`DEFAULT_MAX_QPACK_BLOCKED_STREAM_BYTES`]。`Connection` は
-    /// この上限を超えたストリームを接続エラーにする。
+    /// この上限を超えたストリームを接続エラーにする。これはメモリを守るための
+    /// 実装独自のリソース上限であり、RFC 9204 Section 7.4 の実装上限ではない。
     pub fn set_max_qpack_blocked_bytes(&mut self, size: usize) {
         self.max_qpack_blocked_bytes = size;
     }
@@ -772,8 +785,9 @@ impl RequestStream {
     ///
     /// 既定値は [`DEFAULT_MAX_ENCODED_FIELD_SECTION_SIZE`]。`Connection` が
     /// 自身の `Limits` から設定する。上限を超えるフレームはペイロードを
-    /// `Vec` へコピーする前に `QPACK_DECOMPRESSION_FAILED` で拒否する
-    /// (RFC 9204 Section 7.4)。
+    /// `Vec` へコピーする前に `QPACK_DECOMPRESSION_FAILED` のストリームエラーで
+    /// 拒否する (RFC 9204 Section 7.4)。不正な位置の HEADERS は上限検査より先に
+    /// `H3_FRAME_UNEXPECTED` の接続エラーになる (RFC 9114 Section 4.1 / 4.4)。
     pub(crate) fn set_max_qpack_encoded_field_section_size(&mut self, size: usize) {
         self.max_qpack_encoded_field_section_size = size;
     }
@@ -1215,10 +1229,10 @@ mod tests {
     }
 
     #[test]
-    fn test_request_stream_qpack_encoded_field_section_size_limit() {
+    fn test_request_stream_qpack_encoded_field_section_size_limit_is_stream_error() {
         // HEADERS のペイロードが上限を超える場合は、フレームデコーダーが
-        // ペイロードを Vec へコピーする前に QPACK_DECOMPRESSION_FAILED で
-        // 拒否すること (RFC 9204 Section 7.4)。
+        // ペイロードを Vec へコピーする前に QPACK_DECOMPRESSION_FAILED の
+        // ストリームエラーで拒否すること (RFC 9204 Section 7.4)。
         let mut stream = RequestStream::new(0, Role::Server);
         stream.set_max_qpack_encoded_field_section_size(3);
         stream.receive(&[0x01, 0x04, 0x00, 0x00, 0x00, 0x00], false);
@@ -1226,9 +1240,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::ConnectionError(ErrorCode::QpackDecompressionFailed))
+                Err(Error::StreamError(ErrorCode::QpackDecompressionFailed))
             ),
-            "上限超過の HEADERS は QPACK_DECOMPRESSION_FAILED になること: {result:?}"
+            "上限超過の HEADERS は QPACK_DECOMPRESSION_FAILED のストリームエラーになること: {result:?}"
         );
 
         // 上限ちょうどの HEADERS は受理され、エンコード済みヘッダーとして
@@ -1243,6 +1257,81 @@ mod tests {
         assert!(
             matches!(result, RawReceivedData::Headers(_)),
             "上限ちょうどの HEADERS は受理されること"
+        );
+    }
+
+    #[test]
+    fn test_request_stream_oversized_headers_at_invalid_position_is_connection_error() {
+        // 不正な位置の HEADERS はペイロード長の上限を超えていても、上限超過の
+        // ストリームエラーより先に H3_FRAME_UNEXPECTED の接続エラーになること
+        // (RFC 9114 Section 4.1。CONNECT 本文中は Section 4.4)。
+        let oversized = [0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
+
+        // 受信完了後の HEADERS
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream.set_max_qpack_encoded_field_section_size(3);
+        stream.receive(&[0x01, 0x03, 0x00, 0x00, 0xd1], false);
+        let _ = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("HEADERS として返ること");
+        stream.receive(&[], true);
+        let result = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("StreamEnd として返ること");
+        assert!(matches!(result, RawReceivedData::StreamEnd));
+        stream.receive(&oversized, false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::FrameUnexpected))
+            ),
+            "受信完了後の上限超過 HEADERS は H3_FRAME_UNEXPECTED になること: {result:?}"
+        );
+
+        // トレーラー受信後の HEADERS
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream.set_max_qpack_encoded_field_section_size(3);
+        stream.receive(&[0x01, 0x03, 0x00, 0x00, 0xd1], false);
+        let _ = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("HEADERS として返ること");
+        stream.receive(&[0x01, 0x02, 0x00, 0x00], false);
+        let result = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("Trailers として返ること");
+        assert!(matches!(result, RawReceivedData::Trailers(_)));
+        stream.receive(&oversized, false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::FrameUnexpected))
+            ),
+            "トレーラー後の上限超過 HEADERS は H3_FRAME_UNEXPECTED になること: {result:?}"
+        );
+
+        // CONNECT の本文受信中の HEADERS
+        let mut stream = RequestStream::new(0, Role::Server);
+        stream.set_max_qpack_encoded_field_section_size(3);
+        stream.set_connect();
+        stream.receive(&[0x01, 0x03, 0x00, 0x00, 0xd1], false);
+        let _ = stream
+            .process_raw()
+            .expect("テスト用の処理に成功すること")
+            .expect("HEADERS として返ること");
+        stream.receive(&oversized, false);
+        let result = stream.process_raw();
+        assert!(
+            matches!(
+                result,
+                Err(Error::ConnectionError(ErrorCode::FrameUnexpected))
+            ),
+            "CONNECT 本文中の上限超過 HEADERS は H3_FRAME_UNEXPECTED になること: {result:?}"
         );
     }
 

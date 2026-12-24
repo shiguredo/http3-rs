@@ -141,6 +141,8 @@ pub enum Error {
     /// ままで、別ストリーム由来のエラーは本 variant の対象外。
     ///
     /// RFC 9114 Section 4.1.2 は malformed な要求 / 応答を H3_MESSAGE_ERROR の
+    /// ストリームエラーとして扱うことを MUST とし、RFC 9204 Section 7.4 は
+    /// リクエストストリームの QPACK 実装上限超過を QPACK_DECOMPRESSION_FAILED の
     /// ストリームエラーとして扱うことを MUST とする。接続は継続し、呼び出し側は
     /// 返された `stream_id` を `Connection::stream_reset` で破棄する。
     StreamErrorWithId {
@@ -302,7 +304,9 @@ pub enum FrameDecodeError {
     /// 実装上限を超えている
     ///
     /// RFC 9204 Section 7.4: ペイロードを `Vec` へコピーする前、QPACK の復号を
-    /// 始める前に検出する。接続層は `QPACK_DECOMPRESSION_FAILED` として扱う。
+    /// 始める前に検出する。接続層はリクエストストリームでは
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラー、制御ストリームでは接続
+    /// エラーとして扱う。
     EncodedFieldSectionTooLarge,
 }
 
