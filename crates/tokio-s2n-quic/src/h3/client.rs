@@ -23,10 +23,13 @@ pub struct H3Client {
     qpack_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
     /// QPACK ブロック解除通知
     ///
-    /// uni タスクが QPACK エンコーダーストリームの更新を `feed_stream_only` した後に
-    /// 発火する。リクエスト受信ループはこの Notify を待ってから `drain_events` を回し、
-    /// ブロック解除で生成されたヘッダー・ボディ・StreamEnd イベントを取り出す
-    /// (RFC 9204 Section 2.2.1)。
+    /// uni タスクが単方向ストリームの受信アクションを適用した後 (QPACK エンコーダー
+    /// ストリームの更新を含む)、および QPACK 送信タスクが `StreamReset` で接続エラーを
+    /// 記録した後に発火する。
+    /// `send_request` のレスポンス受信ループはこの Notify を待ってから `drain_events`
+    /// を回し、ブロック解除で生成されたイベント (RFC 9204 Section 2.2.1) または
+    /// ラッチ済みの接続エラー (RFC 9204 Section 4.2 / RFC 9114 Section 6.2.1) を
+    /// 取り出す。
     qpack_unblock_notify: Arc<Notify>,
     /// 制御ストリームタスク
     _control_task: JoinHandle<()>,
@@ -77,10 +80,16 @@ impl H3Client {
         // QPACK データ送信用チャンネル
         let (qpack_tx, mut qpack_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
 
+        // QPACK ブロック解除通知は `qpack_unblock_notify` フィールドの doc を参照。
+        // QPACK 送信タスクも接続エラー記録後に発火するため、タスク起動前に作成する。
+        let qpack_unblock_notify = Arc::new(Notify::new());
+
         // QPACK ストリーム送信タスク
         // エンコーダーストリームとデコーダーストリームを保持し、
         // チャンネル経由で受け取ったデータを送信する。
         // RFC 9204 Section 4.2: ストリームを閉じてはならない。
+        let state_for_qpack = Arc::clone(&state);
+        let notify_for_qpack = Arc::clone(&qpack_unblock_notify);
         let qpack_task = tokio::spawn(async move {
             while let Some((stream_id, data)) = qpack_rx.recv().await {
                 let send_result = if stream_id == encoder_stream_id {
@@ -90,12 +99,39 @@ impl H3Client {
                 } else {
                     continue;
                 };
-                if send_result.is_err() {
-                    break;
+                match send_result {
+                    Ok(()) => {}
+                    Err(s2n_quic::stream::Error::StreamReset { .. }) => {
+                        // ピアが QPACK エンコーダー / デコーダーストリームのクローズを
+                        // 要求した。RFC 9204 Section 4.2: クリティカルストリームの
+                        // クローズは H3_CLOSED_CRITICAL_STREAM の接続エラー。
+                        {
+                            let mut s = state_for_qpack
+                                .lock()
+                                .expect("mutex should not be poisoned");
+                            // stop_sending の戻り値はラッチした接続エラーそのもの
+                            // クリティカルストリームではエラーコードは参照されないため 0 でよい
+                            let _ = s.h3_conn.stop_sending(stream_id, 0);
+                        }
+                        // send_request の select! を起床させ、
+                        // drain_events から接続エラーを返させる
+                        notify_for_qpack.notify_one();
+                        break;
+                    }
+                    // StreamReset 以外は QUIC 接続自体のクローズ等であり、
+                    // 追加の H3 接続エラーを記録せずに送信ループを終了する
+                    Err(_) => break,
                 }
             }
-            // チャンネルが閉じたらストリームを保持したまま待機
-            // (接続終了まで閉じない)
+            // 送信失敗後にチャンネルを閉じ、未送信の QPACK データが
+            // unbounded チャンネルに溜まり続けるのを防ぐ
+            drop(qpack_rx);
+            // ループ終了後は状態と通知の参照を保持する必要がない
+            drop(state_for_qpack);
+            drop(notify_for_qpack);
+            // エンコーダー / デコーダーストリームは接続終了まで保持する
+            // (ピアの STOP_SENDING への RESET_STREAM は transport が送る。
+            //  RFC 9000 Section 3.5)
             std::future::pending::<()>().await;
         });
 
@@ -107,9 +143,6 @@ impl H3Client {
             let _control_send = control_send;
             std::future::pending::<()>().await;
         });
-
-        // QPACK ブロック解除通知は `qpack_unblock_notify` フィールドの doc を参照。
-        let qpack_unblock_notify = Arc::new(Notify::new());
 
         // 単方向ストリーム受信タスク
         let state_for_uni = Arc::clone(&state);
@@ -313,8 +346,8 @@ impl H3Client {
                     }
                 }
                 _ = self.qpack_unblock_notify.notified() => {
-                    // uni タスクがエンコーダーストリーム更新を feed した。
-                    // ループ先頭の drain_events で処理する。
+                    // uni タスクの更新または QPACK 送信タスクの接続エラー記録で
+                    // 起床し、ループ先頭の drain_events で処理する。
                     //
                     // `Notify` は permit を最大 1 つ保持するため、待機登録前の
                     // notify_one() も取りこぼさない。起床のたびに drain_events で

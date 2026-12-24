@@ -1,7 +1,7 @@
 # s2n の QPACK 送信タスクで送信失敗時にチャンネルを閉じ接続エラーにする
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-24
 - Branch: feature/fix-s2n-qpack-send-error
 - Polished: 2026-12-23
 
@@ -35,3 +35,15 @@ s2n-quic アダプタの QPACK 送信タスクは、エンコーダー / デコ�
 - アダプタは QPACK の encoder / decoder `SendStream` に対して `reset` / `finish` / drop を実行しない。
 - 接続エラーが記録されることを確認する E2E テストを `crates/tokio-s2n-quic/tests/` に追加する。実 QUIC 接続を使い (モック・スタブなし)、生の s2n-quic クライアントがサーバーの QPACK encoder ストリームを受け取って STOP_SENDING を送り、ストリームが閉じられるのを待ってから、`SETTINGS_QPACK_MAX_TABLE_CAPACITY` を 0 より大きくした SETTINGS を送る。サーバーは Set Dynamic Table Capacity 命令を生成するので、QPACK encoder ストリームへの送信失敗で `H3_CLOSED_CRITICAL_STREAM` が記録される。その後リクエスト用の bidi ストリームを開いて FIN を付けない有効な部分リクエストデータを送り、`H3ServerConnection::accept_request` が `Error::Http3(ConnectionError(ClosedCriticalStream))` を返すことを確認する。制御ストリームはテスト終了まで保持する。クライアント側も同じ送信失敗処理を実装する。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功する。
+
+## 解決方法
+
+- `H3Client::connect` と `H3ServerConnection::new` で `qpack_unblock_notify` を QPACK 送信タスクの spawn 前に生成し、タスクへ `Arc` を渡すようにした。送信タスクが `StreamReset` を検知すると、`Connection::stop_sending(stream_id, 0)` を呼んでローカルの QPACK エンコーダー / デコーダーストリームのクローズを `H3_CLOSED_CRITICAL_STREAM` の接続エラーとして sans-I/O 層に記録し、ロックを解放してから `qpack_unblock_notify.notify_one()` を呼ぶ。待機中の `H3Client::send_request` / `H3ServerConnection::accept_request` は起床して `drain_events` から接続エラーを受け取る。
+- `Connection::stop_sending` はローカルのクリティカルストリームではエラーコードを参照しないため、第 2 引数は 0 を渡している。`StreamReset` 以外の送信失敗 (QUIC 接続自体のクローズなど) は追加の H3 接続エラーを記録せず送信ループを終了する。
+- QPACK 送信タスクは送信ループ終了後に `qpack_rx` を drop し、送信失敗後の QPACK データが unbounded チャンネルに溜まり続けないようにした。ループ終了後は状態と通知の `Arc` も drop する。アダプタは QPACK の `SendStream` に対して `reset` / `finish` / drop を実行せず、`pending().await` で接続終了まで保持する (RFC 9204 Section 4.2)。ピアの STOP_SENDING に対する RESET_STREAM は s2n-quic の transport が送る (RFC 9000 Section 3.5)。
+- `crates/tokio-s2n-quic/tests/h3_qpack_send_error_e2e.rs` に実 QUIC 接続の E2E テストを 2 件追加した。
+  - 生の s2n-quic クライアントがサーバーの QPACK エンコーダーストリームに STOP_SENDING を送り、ストリームのリセットを待ってから `SETTINGS_QPACK_MAX_TABLE_CAPACITY` を 4096 にした SETTINGS を送る。サーバーが Set Dynamic Table Capacity 命令を送信しようとして失敗し、FIN なしの部分リクエストを送った後に `H3ServerConnection::accept_request` が `Error::Http3(ConnectionError(ClosedCriticalStream))` を返すことを確認する。
+  - 反対に、生の s2n-quic サーバーがクライアントの QPACK エンコーダーストリームへ STOP_SENDING を送り、SETTINGS で QPACK 最大テーブル容量 4096 を通知した後に `H3Client::send_request` が `Error::Http3(ConnectionError(ClosedCriticalStream))` を返すことを確認する。
+- `review-diff-code` を 3 周実行し、致命的・重大の指摘が 0 件になった。1 周目にクライアント側 QPACK 送信タスクの分岐が未テストと指摘されたため、クライアント側 E2E テストを追加した。あわせて通知の doc / コメントの実態合わせ、エラーコード 0 と `StreamReset` 以外の分岐の意図コメント、テストの手順理由コメントとメッセージの日本語化を行った。E2E テストは 10 回以上反復して失敗がないことを確認した。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
+- 検証コマンド: `cargo fmt --all -- --check`、`cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功。
