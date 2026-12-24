@@ -1,7 +1,7 @@
 # get_stream_data の FIN 交付後にストリームを除去する
 
 - Created: 2026-12-23
-- Completed: {YYYY-MM-DD}
+- Completed: 2026-12-24
 - Branch: feature/fix-get-stream-data-fin-remove
 - Polished: 2026-12-23
 
@@ -33,3 +33,18 @@
 - `src/connection/mod.rs` の `#[cfg(test)]` に、サーバーがリクエスト FIN を受信して `fin=true` のレスポンスを送信し、`get_stream_data` で FIN を交付した直後に `streams.contains_key(&stream_id)` が false であることを確認するテストを追加する。片側クローズのストリームが残るテストと、`take_stream_data` の除去を確認するテストも追加する。
 - 既存テストの `get_stream_data` の FIN 交付後 `None` の確認は維持する。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功する。
+
+## 解決方法
+
+- `get_stream_data` と `take_stream_data` の FIN 交付分岐で共通の `finish_fin_delivery` を呼ぶようにした。WebTransport CONNECT ストリームのローカル側 FIN 交付時は `terminate_wt_session` でセッションを終了し、その後 `remove_stream_if_done` を呼んで、FIN 交付時点で除去条件を満たすストリームを `streams` から除去する。`get_stream_data` を直接使う呼び出し側が FIN 交付後に追加の `consume_stream_data` を呼ばなくてもストリームが解放される。
+- `remove_stream_if_done` の tombstone 条件に、送信バッファの未送信チャンクと未交付 FIN が残っていないこと (`has_pending_send` が false) を加えた。tombstone 済みの WebTransport CONNECT ストリームで応答 HEADERS / DATA / FIN が残っている間に `consume_stream_data` や `feed_stream` がストリームを除去し、応答の残りチャンクと FIN が失われる経路を防ぐためである。`StreamState::Closed` かつ送信完了、`Reset` の条件と、片側クローズのストリームを残す挙動は変更していない。FIN を交付すると `has_pending_send` が false になるため、FIN 交付時には従来どおり除去される。
+- 既存の `get_stream_data` の FIN 交付後に `None` を返す挙動は維持した (FIN 交付済みなら FIN は再交付されない)。
+- `src/connection/mod.rs` の `#[cfg(test)]` に次のテストを追加した。
+  - サーバーがリクエスト FIN を受信して FIN 付きレスポンスを送信し、`get_stream_data` で FIN を交付した直後 (`consume_stream_data` を追加で呼ぶ前) に `streams` から除去されること
+  - 片側クローズ (`LocalClosed`) のストリームは `get_stream_data` の FIN 交付後も残り、FIN 交付後に `get_stream_data` が `None` を返すこと
+  - `take_stream_data` の FIN 交付経路でも除去されること
+  - 確立済み WebTransport セッションで `get_stream_data` によりローカル FIN を交付すると、セッション終了、tombstone 記録、ストリーム除去、`SessionClosed` イベントが起きること
+  - tombstone 済みの WebTransport CONNECT ストリームで、応答が複数チャンクに分かれる場合も `get_stream_data` + `consume_stream_data` で FIN まで全チャンクを取得できること
+- `review-diff-code` を 3 周実行した。1 周目で、追加テストが FIN 交付後に `consume_stream_data(stream_id, 0)` を呼んでおり修正前でも通る点と、WebTransport の `get_stream_data` FIN 経路のテストが無い点を指摘され、修正した。2 周目までに `finish_fin_delivery` への共通化、tombstone 済みストリームの未送信応答保持、テストの検証タイミングとヘルパの整理を行った。最終周の致命的・重大の指摘は 0 件だった。
+- `CHANGES.md` は `CODEBASE.md` の指示により更新していない。
+- 検証コマンド: `cargo fmt --all -- --check`、`cargo clippy --workspace --exclude interop_h3 --exclude interop_wt --all-targets -- -D warnings`、`cargo test --workspace --exclude interop_h3 --exclude interop_wt` が成功。
