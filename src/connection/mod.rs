@@ -10,11 +10,17 @@
 //! // クライアント接続を作成
 //! let mut conn = Connection::client(Settings::default());
 //!
-//! // 制御ストリームの送信データを取得して QUIC で送信
+//! // 制御ストリームの送信データをチャンクごとに取得して QUIC で送信
 //! let ctrl_stream_id = 2; // クライアント開始の単方向ストリーム
 //! conn.set_control_stream_id(ctrl_stream_id).expect("infallible: implementation bug if this panics");
-//! if let Some((data, fin)) = conn.get_stream_data(ctrl_stream_id) {
+//! while let Some((data, fin)) = conn.get_stream_data(ctrl_stream_id) {
+//!     let data = data.to_vec();
+//!     let len = data.len();
 //!     // QUIC で送信
+//!     conn.consume_stream_data(ctrl_stream_id, len);
+//!     if fin {
+//!         break;
+//!     }
 //! }
 //!
 //! // リクエストを送信
@@ -629,18 +635,11 @@ impl Connection {
         self.set_encoder_stream_id(encoder_stream_id)?;
         self.set_decoder_stream_id(decoder_stream_id)?;
 
-        let control_data = self
-            .take_stream_data(control_stream_id)
-            .map(|(d, _)| d)
-            .unwrap_or_default();
-        let encoder_data = self
-            .take_stream_data(encoder_stream_id)
-            .map(|(d, _)| d)
-            .unwrap_or_default();
-        let decoder_data = self
-            .take_stream_data(decoder_stream_id)
-            .map(|(d, _)| d)
-            .unwrap_or_default();
+        // 送信バッファはチャンク単位で保持されるため、初期データは全チャンクを
+        // 取り出して連結する
+        let control_data = self.take_all_stream_data(control_stream_id);
+        let encoder_data = self.take_all_stream_data(encoder_stream_id);
+        let decoder_data = self.take_all_stream_data(decoder_stream_id);
 
         Ok(H3InitData {
             control_stream_id,
@@ -650,6 +649,17 @@ impl Connection {
             decoder_stream_id,
             decoder_data,
         })
+    }
+
+    /// ストリームの送信チャンクをすべて取り出して連結する
+    ///
+    /// 制御ストリーム / QPACK ストリームの初期データ取得に使用する。
+    fn take_all_stream_data(&mut self, stream_id: u64) -> Vec<u8> {
+        let mut data = Vec::new();
+        while let Some((chunk, _fin)) = self.take_stream_data(stream_id) {
+            data.extend_from_slice(&chunk);
+        }
+        data
     }
 
     /// ストリームが終了条件を満たした場合に `streams` から除去する
@@ -2059,6 +2069,10 @@ impl Connection {
 
     /// ストリームの送信データを取得
     ///
+    /// 返却単位は先頭チャンク。リクエスト / 制御ストリームでは先頭チャンクだけを
+    /// 返すため、呼び出し側は `consume_stream_data` で消費しながら FIN / `None` まで
+    /// 繰り返す。QPACK エンコーダー / デコーダーストリームでは保留中の全データを返す。
+    ///
     /// リクエストストリームでは FIN を設定済みでもデータが全て消費されるまでは
     /// `fin=false` を返し、データ消費後の追加呼び出しで `(空, fin=true)` を返す。
     /// FIN は送信方向クローズ (RFC 9114 Section 4.1) の実現手段として
@@ -2125,23 +2139,82 @@ impl Connection {
     /// `get_stream_data()` + `consume_stream_data()` を一度に行う convenience メソッド。
     /// データがない場合は `None` を返す。
     ///
-    /// FIN を設定していないストリームでは送信バッファの全データが 1 回の呼び出しで返る。
+    /// 返却単位は先頭チャンク。リクエスト / 制御ストリームでは先頭チャンクだけを
+    /// 返すため、呼び出し側は FIN が交付されるか `take_stream_data` が `None` を返す
+    /// まで繰り返す。QPACK エンコーダー / デコーダーストリームでは保留中の全データを返す。
+    /// 部分消費が残っていない場合は所有権で返してコピーしない。先頭チャンクに部分消費が
+    /// 残っている場合だけ、残りを `Vec` に詰めるコピーが 1 回発生する。
+    ///
     /// FIN を設定済みのストリームでは、データが全て返った後の追加呼び出しで
     /// `(空, fin=true)` が返り、FIN 交付後は `None` を返す (FIN は 1 回だけ交付される)。
     /// 送信方向クローズ (FIN) を QUIC 層へ渡すためにはデータ消費後にもう一度呼び出すこと
     /// (RFC 9114 Section 4.1)。
     pub fn take_stream_data(&mut self, stream_id: u64) -> Option<(Vec<u8>, bool)> {
-        let (data, fin) = self.get_stream_data(stream_id)?;
-        if data.is_empty() && !fin {
-            return None;
+        // WT CONNECT ストリームの FIN 交付前チェックとリクエストストリームの
+        // 先頭チャンク取得を 1 回の lookup で行う
+        let mut fin_pending = false;
+        let request_data = match self.streams.get_mut(&stream_id) {
+            Some(stream) if stream.has_fin_pending() => {
+                stream.mark_fin_sent();
+                fin_pending = true;
+                Vec::new()
+            }
+            Some(stream) => stream.take_send_data().0,
+            None => Vec::new(),
+        };
+        if fin_pending {
+            // WT CONNECT ストリームのローカル側 FIN 交付時はセッションを終了する
+            // (draft-ietf-webtrans-http3-16 Section 6:
+            //  CONNECT ストリームのクローズはどちら側でもセッション終了を意味する)
+            if self.wt_sessions.contains_key(&stream_id) {
+                self.terminate_wt_session(stream_id);
+            }
+            self.remove_stream_if_done(stream_id);
+            return Some((Vec::new(), true));
         }
-        let data = data.to_vec();
-        let len = data.len();
-        self.consume_stream_data(stream_id, len);
-        Some((data, fin))
+
+        // 制御ストリーム
+        if self.control_send.stream_id() == Some(stream_id) {
+            let data = self.control_send.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // QPACK エンコーダーストリーム
+        if self.encoder_stream_id == Some(stream_id) {
+            let data = self.encoder_stream.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // QPACK デコーダーストリーム
+        if self.decoder_stream_id == Some(stream_id) {
+            let data = self.decoder_stream.take_data();
+            if !data.is_empty() {
+                return Some((data, false));
+            }
+        }
+
+        // リクエストストリーム
+        // この呼び出し時点ではストリームを除去しない。tombstone 済みの
+        // WebTransport CONNECT ストリームでも残りのチャンクを失わないため、
+        // 除去は FIN 交付時か、後続の feed_stream / consume_stream_data の
+        // 除去チェックで行う。
+        if !request_data.is_empty() {
+            return Some((request_data, false));
+        }
+
+        None
     }
 
     /// ストリームの送信データを消費
+    ///
+    /// 先頭チャンクから `len` バイト消費する。先頭チャンクの一部だけを消費した場合、
+    /// 未消費の残りは `get_stream_data` が返し、`take_stream_data` は残りを新しい
+    /// `Vec` に詰めるコピーが 1 回発生する。先頭チャンクを超える長さを渡した場合は
+    /// 後続チャンクも順に消費する。
     ///
     /// FIN の交付はこのメソッドでは行われず、データ消費後に `get_stream_data` /
     /// `take_stream_data` を再度呼び出したときに `fin=true` で交付される
@@ -2457,6 +2530,11 @@ impl Connection {
     }
 
     /// ボディを送信
+    ///
+    /// ペイロードが 4 KiB 以下の場合はフレームヘッダーと 1 チャンクにまとめ、
+    /// 4 KiB を超える場合はヘッダーとペイロードを別チャンクに積む。
+    /// `fin=true` の場合は送信方向クローズ (FIN) を設定し、データ全消費後の追加
+    /// 呼び出しで FIN が交付される (RFC 9114 Section 4.1)。
     pub fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
         let result = (|| {
             self.check_error_state()?;
@@ -2466,6 +2544,26 @@ impl Connection {
                 .ok_or(Error::StreamNotFound(stream_id))?;
 
             stream.send_body(data, fin)
+        })();
+        self.remember_connection_error(result)
+    }
+
+    /// ボディを所有権ごと送信
+    ///
+    /// ペイロードの `Vec` はコピーせず、フレームヘッダーと別チャンクとして積む。
+    /// 4 KiB 以下のペイロードでもコピーを避けるためヘッダーとペイロードを分ける。
+    /// 空のペイロードでは DATA フレームを積まない。
+    /// `fin=true` の場合は送信方向クローズ (FIN) を設定し、データ全消費後の追加
+    /// 呼び出しで FIN が交付される (RFC 9114 Section 4.1)。
+    pub fn send_body_vec(&mut self, stream_id: u64, data: Vec<u8>, fin: bool) -> Result<(), Error> {
+        let result = (|| {
+            self.check_error_state()?;
+            let stream = self
+                .streams
+                .get_mut(&stream_id)
+                .ok_or(Error::StreamNotFound(stream_id))?;
+
+            stream.send_body_vec(data, fin)
         })();
         self.remember_connection_error(result)
     }
@@ -3735,6 +3833,115 @@ mod tests {
             data.is_some(),
             "encoder stream should have Set Capacity data after SETTINGS"
         );
+    }
+
+    /// `take_stream_data` が部分消費のない送信データをコピーせず返すことを確認する
+    fn assert_take_without_copy(conn: &mut Connection, stream_id: u64) {
+        let (slice, fin) = conn
+            .get_stream_data(stream_id)
+            .expect("テスト用の送信データがあること");
+        assert!(!slice.is_empty(), "送信データが空でないこと: {stream_id}");
+        assert!(!fin, "データ取得時点では FIN ではないこと: {stream_id}");
+        let ptr = slice.as_ptr();
+        let len = slice.len();
+
+        let (owned, taken_fin) = conn
+            .take_stream_data(stream_id)
+            .expect("テスト用の所有権取得に成功すること");
+        assert!(
+            !taken_fin,
+            "データ取得時点では FIN ではないこと: {stream_id}"
+        );
+        assert_eq!(owned.len(), len, "取得データ長が一致すること: {stream_id}");
+        assert_eq!(
+            owned.as_ptr(),
+            ptr,
+            "部分消費がない場合はコピーせず所有権を返すこと: {stream_id}"
+        );
+    }
+
+    #[test]
+    fn test_init_h3_streams_collects_all_control_chunks() {
+        // init_h3_streams は制御ストリームに複数チャンクが積まれていても
+        // すべてのチャンクを control_data に含める
+        let mut conn = Connection::client(Settings::default());
+        conn.send_goaway(VarInt::new(0).expect("テスト用の GOAWAY ID を作成できること"))
+            .expect("GOAWAY を送信できること");
+        let init = conn
+            .init_h3_streams(2, 6, 10)
+            .expect("H3 ストリームを初期化できること");
+
+        // GOAWAY を含まない初期化データと比較し、GOAWAY フレームが末尾に
+        // 含まれていることを確認する
+        let mut baseline = Connection::client(Settings::default());
+        let baseline_init = baseline
+            .init_h3_streams(2, 6, 10)
+            .expect("H3 ストリームを初期化できること");
+        assert!(
+            init.control_data.len() > baseline_init.control_data.len(),
+            "GOAWAY を含む分だけ制御ストリームの初期データが長いこと"
+        );
+        assert_eq!(
+            &init.control_data[..baseline_init.control_data.len()],
+            baseline_init.control_data.as_slice(),
+            "SETTINGS のチャンクが先頭に含まれること"
+        );
+        assert_eq!(
+            &init.control_data[baseline_init.control_data.len()..],
+            &[0x07, 0x01, 0x00],
+            "GOAWAY フレームが control_data に含まれること"
+        );
+    }
+
+    #[test]
+    fn test_take_stream_data_moves_all_stream_kinds_without_copy() {
+        // 制御 / リクエスト / QPACK エンコーダー / QPACK デコーダーの 4 経路すべてで、
+        // 部分消費が残っていない場合は take_stream_data がコピーせずに返す
+        let mut conn = Connection::client(Settings::default());
+        conn.set_control_stream_id(2)
+            .expect("テスト用の処理に成功すること");
+
+        // 制御ストリーム: 初期 SETTINGS を消費した後、GOAWAY を積んで確認する
+        let _ = conn
+            .take_stream_data(2)
+            .expect("制御ストリームの初期データを取得できること");
+        conn.send_goaway(VarInt::new(0).expect("テスト用の処理に成功すること"))
+            .expect("GOAWAY を送信できること");
+        assert_take_without_copy(&mut conn, 2);
+
+        // リクエストストリーム: リクエストヘッダーを 1 チャンクとして確認する
+        let headers = [
+            Header::new(b":method", b"GET").expect("テスト用の処理に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用の処理に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用の処理に成功すること"),
+            Header::new(b":authority", b"example.com").expect("テスト用の処理に成功すること"),
+        ];
+        let stream_id = conn
+            .send_request(&headers, false)
+            .expect("リクエストを送信できること");
+        assert_take_without_copy(&mut conn, stream_id);
+
+        // QPACK エンコーダーストリーム: ピア SETTINGS の容量広告で
+        // Set Dynamic Table Capacity 命令を生成して確認する
+        conn.set_encoder_stream_id(6)
+            .expect("テスト用の処理に成功すること");
+        let _ = conn
+            .take_stream_data(6)
+            .expect("エンコーダーストリームの初期データを取得できること");
+        conn.feed_stream(3, &[0x00, 0x04, 0x03, 0x01, 0x50, 0x00], false)
+            .expect("ピア SETTINGS を受信できること");
+        assert_take_without_copy(&mut conn, 6);
+
+        // QPACK デコーダーストリーム: リクエストの RESET_STREAM で
+        // Stream Cancellation を生成して確認する
+        conn.set_decoder_stream_id(10)
+            .expect("テスト用の処理に成功すること");
+        let _ = conn
+            .take_stream_data(10)
+            .expect("デコーダーストリームの初期データを取得できること");
+        conn.stream_reset(stream_id, 0, 0)
+            .expect("RESET_STREAM を処理できること");
+        assert_take_without_copy(&mut conn, 10);
     }
 
     #[test]
@@ -5592,6 +5799,167 @@ mod tests {
         assert!(
             !client.wt_sessions.contains_key(&session_id),
             "セッション終了後は wt_sessions から除去されること"
+        );
+    }
+
+    #[test]
+    fn test_wt_session_terminated_on_local_fin_via_take_stream_data() {
+        // ローカル側の FIN 交付を take_stream_data で行うと、WebTransport
+        // セッションが終了し、CONNECT ストリームが除去される
+        let (mut client, mut server) = setup_wt_pair();
+
+        // WT CONNECT + 200 OK のハンドシェイク
+        let headers = vec![
+            Header::new(b":method", b"CONNECT").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":protocol", b"webtransport-h3")
+                .expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/wt").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("CONNECT リクエストを送信できること");
+        let mut req_data = Vec::new();
+        while let Some((chunk, _)) = client.take_stream_data(stream_id) {
+            req_data.extend_from_slice(&chunk);
+        }
+        server
+            .feed_stream(stream_id, &req_data, false)
+            .expect("CONNECT リクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+
+        let response =
+            vec![Header::new(b":status", b"200").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, false)
+            .expect("200 レスポンスを送信できること");
+        let mut resp_data = Vec::new();
+        while let Some((chunk, _)) = server.take_stream_data(stream_id) {
+            resp_data.extend_from_slice(&chunk);
+        }
+        client
+            .feed_stream(stream_id, &resp_data, false)
+            .expect("200 レスポンスを feed できること");
+        let _ = client
+            .drain_events()
+            .expect("クライアントのイベントを取得できること");
+        assert!(
+            client.wt_sessions.contains_key(&stream_id),
+            "ハンドシェイク後はセッションが確立していること"
+        );
+
+        // クライアントのローカル側を FIN で閉じ、take_stream_data で交付する
+        client
+            .send_body_vec(stream_id, Vec::new(), true)
+            .expect("CONNECT ストリームのローカル側を FIN にできること");
+        let (fin_data, fin) = client
+            .take_stream_data(stream_id)
+            .expect("FIN を交付できること");
+        assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+        assert!(fin, "FIN が交付されること");
+
+        // セッション終了とストリーム除去を確認する
+        assert!(
+            !client.wt_sessions.contains_key(&stream_id),
+            "ローカル側 FIN の交付でセッションが終了すること"
+        );
+        assert!(
+            client.closed_wt_sessions.contains(&stream_id),
+            "終了済みセッション ID が tombstone に記録されること"
+        );
+        assert!(
+            !client.streams.contains_key(&stream_id),
+            "セッション終了後は CONNECT ストリームが streams から除去されること"
+        );
+        let events = client
+            .drain_events()
+            .expect("クライアントのイベントを取得できること");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::WebTransport(WebTransportEvent::SessionClosed { session_id: sid, .. })
+                    if *sid == stream_id
+            )),
+            "WebTransportEvent::SessionClosed が発火すること: {events:?}"
+        );
+    }
+
+    #[test]
+    fn test_tombstoned_wt_connect_stream_keeps_all_chunks_until_fin() {
+        // 非 2xx 応答で tombstone になった WebTransport CONNECT ストリームでも、
+        // 応答 HEADERS とボディが複数チャンクに分かれる場合、FIN 交付まで
+        // すべてのチャンクを失わずに取り出せる
+        let (mut client, mut server) = setup_wt_pair();
+
+        let headers = vec![
+            Header::new(b":method", b"CONNECT").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":protocol", b"webtransport-h3")
+                .expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":scheme", b"https").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":authority", b"example.com").expect("テスト用のヘッダーを作成できること"),
+            Header::new(b":path", b"/wt").expect("テスト用のヘッダーを作成できること"),
+        ];
+        let stream_id = client
+            .send_request(&headers, false)
+            .expect("CONNECT リクエストを送信できること");
+        let mut request_data = Vec::new();
+        while let Some((chunk, _)) = client.take_stream_data(stream_id) {
+            request_data.extend_from_slice(&chunk);
+        }
+        server
+            .feed_stream(stream_id, &request_data, false)
+            .expect("CONNECT リクエストを feed できること");
+        let _ = server
+            .drain_events()
+            .expect("サーバーのイベントを取得できること");
+        assert!(
+            server.wt_sessions.contains_key(&stream_id),
+            "CONNECT 受信直後は Pending セッションが存在すること"
+        );
+
+        // 非 2xx 応答を fin=false で送り、Pending セッションを tombstone にする
+        let response =
+            vec![Header::new(b":status", b"404").expect("テスト用のヘッダーを作成できること")];
+        server
+            .send_response(stream_id, &response, false)
+            .expect("404 レスポンスを送信できること");
+        assert!(
+            server.closed_wt_sessions.contains(&stream_id),
+            "非 2xx 応答で Pending セッションが終了すること"
+        );
+
+        // 4 KiB を超えるボディと FIN を積み、応答 HEADERS と合わせて複数チャンクにする
+        let body = vec![0x5Au8; 8 * 1024];
+        server
+            .send_body_vec(stream_id, body.clone(), true)
+            .expect("ボディを所有権ごと送信できること");
+
+        let mut collected = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let (chunk, fin) = server
+                .take_stream_data(stream_id)
+                .expect("残りのチャンクを取得できること");
+            collected.extend_from_slice(&chunk);
+            chunks += 1;
+            if fin {
+                break;
+            }
+        }
+        assert!(
+            chunks >= 3,
+            "応答 HEADERS、DATA ヘッダー、ペイロードが複数チャンクで返ること (chunks={chunks})"
+        );
+        assert!(
+            collected.ends_with(&body),
+            "ボディが欠落せずに末尾へ含まれること"
+        );
+        assert!(
+            !server.streams.contains_key(&stream_id),
+            "FIN 交付後にストリームが除去されること"
         );
     }
 
@@ -7471,6 +7839,11 @@ mod tests {
             "send_body は拒否されること"
         );
         assert_eq!(
+            conn.send_body_vec(4, b"x".to_vec(), false).unwrap_err(),
+            expected,
+            "send_body_vec は拒否されること"
+        );
+        assert_eq!(
             conn.send_goaway(VarInt::from_static(0)).unwrap_err(),
             expected,
             "send_goaway は拒否されること"
@@ -7504,6 +7877,12 @@ mod tests {
         assert!(
             matches!(err, Error::StreamNotFound(4)),
             "ストリームエラーであること: {err:?}"
+        );
+        // send_body_vec も同じく StreamNotFound を返す
+        let err = conn.send_body_vec(4, b"x".to_vec(), false).unwrap_err();
+        assert!(
+            matches!(err, Error::StreamNotFound(4)),
+            "send_body_vec もストリームエラーであること: {err:?}"
         );
         assert!(conn.error.is_none(), "ストリームエラーは記録されないこと");
     }

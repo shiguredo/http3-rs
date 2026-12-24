@@ -175,7 +175,7 @@ where
             let result = state
                 .h3
                 .send_response(stream_id, &headers, false)
-                .and_then(|()| state.h3.send_body(stream_id, &body, true));
+                .and_then(|()| state.h3.send_body_vec(stream_id, body, true));
             if let Err(e) = result {
                 // 応答送信時のストリームエラーも接続全体を閉じる根拠にしない
                 if e.is_stream_error() || e.is_closed_stream_error() {

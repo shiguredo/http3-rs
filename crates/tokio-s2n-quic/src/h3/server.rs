@@ -464,7 +464,7 @@ impl H3Request {
     /// レスポンスを送信する
     pub async fn send_response(&self, response: H3Response) -> crate::Result<()> {
         // Sans I/O でレスポンスをエンコード
-        let (data, fin) = {
+        {
             let mut s = self.state.lock().expect("mutex should not be poisoned");
 
             let mut headers = vec![Header::new(
@@ -475,22 +475,8 @@ impl H3Request {
                 headers.push(Header::new(name.as_slice(), value.as_slice())?);
             }
 
-            s.prepare_response(self.stream_id, &headers, &response.body)?;
-
-            // エンコード済みデータを取得 (FIN 交付までループする)
-            // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
-            // 送信方向クローズがメッセージ終端を表すことは RFC 9114 Section 4.1 が定める
-            let mut data = Vec::new();
-            let mut fin = false;
-            while let Some((chunk, f)) = s.get_stream_data(self.stream_id) {
-                data.extend_from_slice(&chunk);
-                fin = f;
-                if fin {
-                    break;
-                }
-            }
-            (data, fin)
-        };
+            s.prepare_response(self.stream_id, &headers, response.body)?;
+        }
 
         // エンコード時に QPACK データが生成される可能性がある
         flush_qpack(&self.state, &self.qpack_tx);
@@ -503,15 +489,26 @@ impl H3Request {
             .take()
             .ok_or_else(|| crate::Error::InvalidState("response already sent".to_string()))?;
 
-        send_stream
-            .send(Bytes::from(data))
-            .await
-            .map_err(crate::Error::transport)?;
-
-        // FIN 交付を受領した場合のみ finish() する
-        if fin {
-            send_stream.finish().map_err(crate::Error::transport)?;
-        }
+        // レスポンス送信。送信バッファのチャンクを 1 つずつ送る。
+        // FIN (送信方向クローズ) はデータ全消費後の追加呼び出しで交付される。
+        // 送信方向クローズがメッセージ終端を表すことは RFC 9114 Section 4.1 が定める。
+        crate::internal::send_stream_chunks(
+            &mut send_stream,
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .h3_conn
+                    .take_stream_data(self.stream_id)
+            },
+            || {
+                self.state
+                    .lock()
+                    .expect("mutex should not be poisoned")
+                    .discard_stream(self.stream_id);
+            },
+        )
+        .await?;
 
         Ok(())
     }

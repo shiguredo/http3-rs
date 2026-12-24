@@ -3,6 +3,11 @@ use shiguredo_http3::{
     WebTransportEvent, webtransport,
 };
 
+#[path = "helpers/stream_data.rs"]
+mod stream_data;
+
+use stream_data::take_all_stream_data;
+
 /// 制御ストリーム ID を設定し、サーバー制御ストリームをクライアントに受信させたペアを構築する
 fn setup_pair() -> (ClientConnection, ServerConnection) {
     let mut client = ClientConnection::new(Settings::default());
@@ -11,7 +16,7 @@ fn setup_pair() -> (ClientConnection, ServerConnection) {
     server.set_control_stream_id(3).expect("test must succeed");
 
     // サーバー制御ストリームデータ（ストリームタイプ + SETTINGS）をクライアントに feed
-    let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+    let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
     client
         .feed_stream(3, &server_ctrl, false)
         .expect("test must succeed");
@@ -47,7 +52,7 @@ fn send_request_after_goaway_returns_stream_error() {
     server
         .send_goaway(VarInt::new(4).expect("test must succeed"))
         .expect("test must succeed");
-    let (goaway_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (goaway_data, _) = take_all_stream_data(|| server.take_stream_data(3));
     client
         .feed_stream(3, &goaway_data, false)
         .expect("test must succeed");
@@ -77,7 +82,7 @@ fn send_request_below_goaway_boundary_succeeds() {
     server
         .send_goaway(VarInt::new(8).expect("test must succeed"))
         .expect("test must succeed");
-    let (goaway_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (goaway_data, _) = take_all_stream_data(|| server.take_stream_data(3));
     client
         .feed_stream(3, &goaway_data, false)
         .expect("test must succeed");
@@ -121,7 +126,7 @@ fn connection_maintained_after_stream_error() {
     server
         .send_goaway(VarInt::new(4).expect("test must succeed"))
         .expect("test must succeed");
-    let (goaway_data, _) = server.take_stream_data(3).expect("test must succeed");
+    let (goaway_data, _) = take_all_stream_data(|| server.take_stream_data(3));
     client
         .feed_stream(3, &goaway_data, false)
         .expect("test must succeed");
@@ -136,9 +141,9 @@ fn connection_maintained_after_stream_error() {
 
     // 既存ストリーム (stream_id=0) のデータ取得は引き続き可能
     // (send_request 時に HEADERS フレームが生成されているので take_stream_data で取得できる)
-    let data = client.take_stream_data(stream_id);
+    let (data, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
     assert!(
-        data.is_some(),
+        !data.is_empty(),
         "StreamError 後も既存ストリームのデータ取得が可能であること"
     );
 }
@@ -218,14 +223,21 @@ fn send_body_fin_is_delivered_after_body() {
         .send_body(stream_id, b"hello", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + DATA (fin=false)
+    // HEADERS は DATA と別チャンクで交付される
     let (data, fin) = client
         .take_stream_data(stream_id)
         .expect("test must succeed");
-    assert!(!data.is_empty(), "HEADERS + DATA が取得できること");
+    assert!(!data.is_empty(), "HEADERS が取得できること");
     assert!(!fin, "データと同時に FIN は交付されないこと");
 
-    // 2 回目: (空, fin=true)
+    // DATA はボディ専用のチャンクとして交付される
+    let (data, fin) = client
+        .take_stream_data(stream_id)
+        .expect("test must succeed");
+    assert!(!data.is_empty(), "DATA が取得できること");
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+
+    // 全データ消費後の追加呼び出しで (空, fin=true) が交付される
     let (data, fin) = client
         .take_stream_data(stream_id)
         .expect("test must succeed");
@@ -258,24 +270,338 @@ fn fin_is_delivered_only_after_all_chunks_consumed() {
         .send_body(stream_id, b"!", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + 全 DATA (fin=false)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(!data.is_empty(), "HEADERS + 全 DATA が取得できること");
-    assert!(!fin, "データと同時に FIN は交付されないこと");
+    // 全データのチャンクを消費し切るまで FIN は交付されない
+    let mut data_chunks = 0;
+    loop {
+        let (data, fin) = client
+            .take_stream_data(stream_id)
+            .expect("test must succeed");
+        if data.is_empty() {
+            assert!(fin, "データが空なら FIN が交付されること");
+            break;
+        }
+        data_chunks += 1;
+        assert!(!fin, "データと同時に FIN は交付されないこと");
+    }
+    assert!(
+        data_chunks >= 4,
+        "HEADERS と 3 件の DATA が別チャンクで取得できること: {data_chunks}"
+    );
 
-    // 2 回目: 全データ消費後の追加呼び出しで (空, fin=true)
-    let (data, fin) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(data.is_empty(), "FIN 交付時はデータが空であること");
-    assert!(fin, "全データ消費後に FIN が交付されること");
-
-    // 3 回目: None
+    // FIN 交付後は None
     assert!(
         client.take_stream_data(stream_id).is_none(),
         "FIN 交付後は take_stream_data が None を返すこと"
+    );
+}
+
+#[test]
+fn send_body_vec_sends_payload_without_copy() {
+    // send_body_vec はペイロードをコピーせず、4 KiB 以下でもフレームヘッダーと
+    // 別チャンクとして積む
+    let (mut client, _server) = setup_pair();
+    let stream_id = client
+        .send_request(&request_headers(), false)
+        .expect("テスト用の処理に成功すること");
+    let (headers_chunk, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(
+        !headers_chunk.is_empty(),
+        "HEADERS チャンクが取得できること"
+    );
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+
+    let payload = vec![0x5Au8; 8];
+    let payload_ptr = payload.as_ptr();
+    client
+        .send_body_vec(stream_id, payload, true)
+        .expect("テスト用の処理に成功すること");
+
+    let (data_header, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!data_header.is_empty(), "DATA ヘッダーが取得できること");
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+    assert_eq!(
+        data_header.len(),
+        2,
+        "DATA ヘッダーだけが先頭チャンクになること"
+    );
+
+    let (owned_payload, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+    assert_eq!(owned_payload.as_slice(), &[0x5Au8; 8]);
+    assert_eq!(
+        owned_payload.as_ptr(),
+        payload_ptr,
+        "ペイロードがコピーされず所有権ごと返ること"
+    );
+
+    let (fin_data, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+    assert!(fin, "全データ消費後に FIN が交付されること");
+    assert!(
+        client.take_stream_data(stream_id).is_none(),
+        "FIN 交付後は take_stream_data が None を返すこと"
+    );
+}
+
+#[test]
+fn server_send_body_vec_sends_payload_without_copy() {
+    // ServerConnection::send_body_vec もペイロードをコピーせず、4 KiB 以下でも
+    // フレームヘッダーと別チャンクとして積む
+    let (mut client, mut server) = setup_pair();
+    let stream_id = client
+        .send_request(&request_headers(), false)
+        .expect("テスト用の処理に成功すること");
+    let (request, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!request.is_empty(), "リクエストチャンクが取得できること");
+    server
+        .feed_stream(stream_id, &request, false)
+        .expect("テスト用の処理に成功すること");
+    while server
+        .poll_event()
+        .expect("テスト用の処理に成功すること")
+        .is_some()
+    {}
+
+    let response = vec![Header::new(b":status", b"200").expect("テスト用の処理に成功すること")];
+    server
+        .send_response(stream_id, &response, false)
+        .expect("テスト用の処理に成功すること");
+    let (headers_chunk, fin) = server
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(
+        !headers_chunk.is_empty(),
+        "HEADERS チャンクが取得できること"
+    );
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+
+    let payload = vec![0x7Au8; 8];
+    let payload_ptr = payload.as_ptr();
+    server
+        .send_body_vec(stream_id, payload, true)
+        .expect("テスト用の処理に成功すること");
+
+    let (data_header, fin) = server
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!data_header.is_empty(), "DATA ヘッダーが取得できること");
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+    assert_eq!(
+        data_header.len(),
+        2,
+        "DATA ヘッダーだけが先頭チャンクになること"
+    );
+
+    let (owned_payload, fin) = server
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+    assert_eq!(owned_payload.as_slice(), &[0x7Au8; 8]);
+    assert_eq!(
+        owned_payload.as_ptr(),
+        payload_ptr,
+        "ペイロードがコピーされず所有権ごと返ること"
+    );
+
+    let (fin_data, fin) = server
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+    assert!(fin, "全データ消費後に FIN が交付されること");
+    assert!(
+        server.take_stream_data(stream_id).is_none(),
+        "FIN 交付後は take_stream_data が None を返すこと"
+    );
+}
+
+#[test]
+fn get_stream_data_returns_first_chunk_for_large_body() {
+    // 4 KiB を超える DATA はヘッダーとペイロードが別チャンクになり、
+    // get_stream_data は先頭チャンクだけを返す
+    let (mut client, _server) = setup_pair();
+    let stream_id = client
+        .send_request(&request_headers(), false)
+        .expect("テスト用の処理に成功すること");
+    let (headers_chunk, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(
+        !headers_chunk.is_empty(),
+        "HEADERS チャンクが取得できること"
+    );
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+
+    let large = vec![0x6Bu8; 4097];
+    client
+        .send_body(stream_id, &large, true)
+        .expect("テスト用の処理に成功すること");
+
+    let (header, fin) = client
+        .get_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "データ取得時点では FIN ではないこと");
+    assert_eq!(header.len(), 3, "DATA ヘッダーだけが先頭チャンクになること");
+    let header_len = header.len();
+    client.consume_stream_data(stream_id, header_len);
+
+    let (payload, fin) = client
+        .get_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "ペイロード取得時点では FIN ではないこと");
+    assert_eq!(
+        payload,
+        large.as_slice(),
+        "ペイロードが別チャンクで取得できること"
+    );
+    let payload_len = payload.len();
+    client.consume_stream_data(stream_id, payload_len);
+
+    let (fin_data, fin) = client
+        .get_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+    assert!(fin, "全データ消費後に FIN が交付されること");
+    let fin_len = fin_data.len();
+    client.consume_stream_data(stream_id, fin_len);
+    assert!(
+        client.get_stream_data(stream_id).is_none(),
+        "FIN 交付後は get_stream_data が None を返すこと"
+    );
+}
+
+#[test]
+fn take_stream_data_after_partial_consume_copies_remaining_chunk() {
+    // 先頭チャンクの一部だけを consume した後に take_stream_data を呼ぶと、
+    // 残りを新しい Vec に詰めるコピーが 1 回発生する
+    let (mut client, _server) = setup_pair();
+    let stream_id = client
+        .send_request(&request_headers(), false)
+        .expect("テスト用の処理に成功すること");
+    let (headers_chunk, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(
+        !headers_chunk.is_empty(),
+        "HEADERS チャンクが取得できること"
+    );
+    assert!(!fin, "データと同時に FIN は交付されないこと");
+
+    client
+        .send_body(stream_id, b"partial", true)
+        .expect("テスト用の処理に成功すること");
+    let (data, fin) = client
+        .get_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "データ取得時点では FIN ではないこと");
+    assert!(!data.is_empty(), "DATA チャンクが取得できること");
+    let original_ptr = data.as_ptr();
+    let original_len = data.len();
+    let half = original_len / 2;
+    assert!(half > 0, "先頭チャンクが 2 バイト以上あること");
+    client.consume_stream_data(stream_id, half);
+
+    let (remaining, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(!fin, "残データ取得時点では FIN ではないこと");
+    assert_eq!(remaining.len(), original_len - half);
+    assert_ne!(
+        remaining.as_ptr(),
+        original_ptr,
+        "部分消費後の take は残りをコピーすること"
+    );
+
+    let (fin_data, fin) = client
+        .take_stream_data(stream_id)
+        .expect("テスト用の処理に成功すること");
+    assert!(fin_data.is_empty(), "FIN 交付時はデータが空であること");
+    assert!(fin, "全データ消費後に FIN が交付されること");
+}
+
+#[test]
+fn control_stream_get_stream_data_returns_first_chunk() {
+    // 制御ストリームの送信データもチャンク単位で返り、GOAWAY を連続で積むと
+    // 1 回の get_stream_data では先頭チャンクだけが返る
+    let (_client, mut server) = setup_pair();
+    server
+        .send_goaway(VarInt::new(8).expect("テスト用の GOAWAY ID を作成できること"))
+        .expect("1 件目の GOAWAY を送信できること");
+    server
+        .send_goaway(VarInt::new(4).expect("テスト用の GOAWAY ID を作成できること"))
+        .expect("2 件目の GOAWAY を送信できること");
+
+    let (first, fin) = server
+        .get_stream_data(3)
+        .expect("1 件目の GOAWAY を取得できること");
+    assert!(!fin, "制御ストリームに FIN はないこと");
+    assert_eq!(
+        first,
+        &[0x07, 0x01, 0x08],
+        "GOAWAY(8) フレームが先頭チャンクであること"
+    );
+    let first = first.to_vec();
+    server.consume_stream_data(3, first.len());
+
+    let (second, fin) = server
+        .get_stream_data(3)
+        .expect("2 件目の GOAWAY を取得できること");
+    assert!(!fin, "制御ストリームに FIN はないこと");
+    assert_eq!(
+        second,
+        &[0x07, 0x01, 0x04],
+        "GOAWAY(4) フレームが 2 番目のチャンクであること"
+    );
+    let second_len = second.len();
+    server.consume_stream_data(3, second_len);
+    assert!(
+        server.get_stream_data(3).is_none(),
+        "全チャンク消費後は get_stream_data が None を返すこと"
+    );
+}
+
+#[test]
+fn control_stream_take_stream_data_returns_first_chunk() {
+    // take_stream_data も制御ストリームでは先頭チャンクだけを返し、全チャンクを
+    // 取り出すと None を返す
+    let (_client, mut server) = setup_pair();
+    server
+        .send_goaway(VarInt::new(8).expect("テスト用の GOAWAY ID を作成できること"))
+        .expect("1 件目の GOAWAY を送信できること");
+    server
+        .send_goaway(VarInt::new(4).expect("テスト用の GOAWAY ID を作成できること"))
+        .expect("2 件目の GOAWAY を送信できること");
+
+    let (first, fin) = server
+        .take_stream_data(3)
+        .expect("1 件目の GOAWAY を取得できること");
+    assert!(!fin, "制御ストリームに FIN はないこと");
+    assert_eq!(
+        first,
+        vec![0x07, 0x01, 0x08],
+        "GOAWAY(8) フレームが先頭チャンクであること"
+    );
+
+    let (second, fin) = server
+        .take_stream_data(3)
+        .expect("2 件目の GOAWAY を取得できること");
+    assert!(!fin, "制御ストリームに FIN はないこと");
+    assert_eq!(
+        second,
+        vec![0x07, 0x01, 0x04],
+        "GOAWAY(4) フレームが 2 番目のチャンクであること"
+    );
+
+    assert!(
+        server.take_stream_data(3).is_none(),
+        "全チャンク取得後は take_stream_data が None を返すこと"
     );
 }
 
@@ -370,33 +696,37 @@ fn fin_is_delivered_after_partial_consumption() {
         .send_body(stream_id, b"hello world", true)
         .expect("test must succeed");
 
-    // 1 回目: HEADERS + DATA (fin=false)。半分だけ消費する
+    // 1 回目: 先頭チャンク (HEADERS) の半分だけ消費する
     let (data, fin) = client
         .get_stream_data(stream_id)
         .expect("test must succeed");
     assert!(!fin, "部分消費前は fin=false であること");
     let half = data.len() / 2;
+    assert!(half > 0, "先頭チャンクが 2 バイト以上あること");
     client.consume_stream_data(stream_id, half);
 
-    // 2 回目: 残データが返る (fin=false)。全消費する
-    let (data, fin) = client
-        .get_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(!data.is_empty(), "残データが取得できること");
-    assert!(!fin, "データが残っている間は fin=false であること");
-    let len = data.len();
-    client.consume_stream_data(stream_id, len);
+    // 2 回目以降: 先頭チャンクの残りと後続の DATA チャンクを消費し切るまで
+    // FIN は交付されない
+    let mut remaining_chunks = 0;
+    loop {
+        let (data, fin) = client
+            .get_stream_data(stream_id)
+            .expect("test must succeed");
+        if fin {
+            assert!(data.is_empty(), "FIN 交付時はデータが空であること");
+            break;
+        }
+        assert!(!data.is_empty(), "残データが取得できること");
+        remaining_chunks += 1;
+        let len = data.len();
+        client.consume_stream_data(stream_id, len);
+    }
+    assert!(
+        remaining_chunks >= 2,
+        "HEADERS の残りと DATA のチャンクが取得できること: {remaining_chunks}"
+    );
 
-    // 3 回目: 全消費後の追加呼び出しで (空, fin=true)
-    let (data, fin) = client
-        .get_stream_data(stream_id)
-        .expect("test must succeed");
-    assert!(data.is_empty(), "FIN 交付時はデータが空であること");
-    assert!(fin, "全データ消費後に FIN が交付されること");
-    let len = data.len();
-    client.consume_stream_data(stream_id, len);
-
-    // 4 回目: None
+    // 全消費後は FIN 交付済みで None
     assert!(
         client.get_stream_data(stream_id).is_none(),
         "FIN 交付後は get_stream_data が None を返すこと"
@@ -443,13 +773,12 @@ fn send_response_fin_is_delivered_via_take_stream_data() {
 
     // クライアントからリクエストを送信してサーバーに feed
     let stream_id = client
-        .send_request(&headers, false)
+        .send_request(&headers, true)
         .expect("test must succeed");
-    let (req_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
+    let (req_data, req_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(req_fin, "リクエスト送信で FIN が交付されること");
     server
-        .feed_stream(stream_id, &req_data, true)
+        .feed_stream(stream_id, &req_data, req_fin)
         .expect("test must succeed");
     while let Some(_ev) = server.poll_event().expect("test must succeed") {}
 
@@ -517,10 +846,12 @@ fn send_request_with_many_large_headers_succeeds() {
     assert_eq!(small_stream_id, 4);
 
     // 大きいヘッダーのストリームから HEADERS データを取得できること
+    let (header_data, fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
     assert!(
-        client.take_stream_data(stream_id).is_some(),
+        !header_data.is_empty(),
         "大きいヘッダーの HEADERS データが取得できること"
     );
+    assert!(fin, "大きいヘッダーの送信で FIN が交付されること");
 }
 
 #[test]
@@ -565,9 +896,8 @@ fn received_body_over_limit_is_excessive_load() {
         .expect("test must succeed");
 
     // ヘッダーをサーバーに届けてイベントを消費する
-    let (header_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
+    let (header_data, header_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!header_fin, "ボディ送信前は FIN が交付されないこと");
     server
         .feed_stream(stream_id, &header_data, false)
         .expect("test must succeed");
@@ -577,12 +907,11 @@ fn received_body_over_limit_is_excessive_load() {
     client
         .send_body(stream_id, b"hello", true)
         .expect("test must succeed");
-    let (body_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
+    let (body_data, body_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(body_fin, "ボディ送信で FIN が交付されること");
 
     let err = server
-        .feed_stream(stream_id, &body_data, true)
+        .feed_stream(stream_id, &body_data, body_fin)
         .expect_err("上限を超えるボディは拒否されること");
     assert!(
         matches!(err, Error::ConnectionError(ErrorCode::ExcessiveLoad)),
@@ -604,11 +933,10 @@ fn connection_debug_redacts_sensitive_headers() {
     let stream_id = client
         .send_request(&headers, true)
         .expect("test must succeed");
-    let (header_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("test must succeed");
+    let (header_data, header_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(header_fin, "リクエスト送信で FIN が交付されること");
     server
-        .feed_stream(stream_id, &header_data, true)
+        .feed_stream(stream_id, &header_data, header_fin)
         .expect("test must succeed");
 
     let debug = format!("{server:?}");
@@ -633,9 +961,8 @@ fn request_stream_wt_stream_after_headers_is_frame_unexpected() {
         .expect("テスト用の処理に成功すること");
 
     // HEADERS をサーバーに届けてイベントを消費する
-    let (header_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("テスト用の処理に成功すること");
+    let (header_data, header_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!header_fin, "ボディ送信前は FIN が交付されないこと");
     server
         .feed_stream(stream_id, &header_data, false)
         .expect("テスト用の処理に成功すること");
@@ -665,9 +992,8 @@ fn request_stream_wt_stream_split_varint_is_frame_unexpected() {
     let stream_id = client
         .send_request(&request_headers(), false)
         .expect("テスト用の処理に成功すること");
-    let (header_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("テスト用の処理に成功すること");
+    let (header_data, header_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!header_fin, "ボディ送信前は FIN が交付されないこと");
     server
         .feed_stream(stream_id, &header_data, false)
         .expect("テスト用の処理に成功すること");
@@ -702,9 +1028,8 @@ fn response_stream_wt_stream_after_headers_is_frame_unexpected() {
     let stream_id = client
         .send_request(&request_headers(), false)
         .expect("テスト用の処理に成功すること");
-    let (request_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("テスト用の処理に成功すること");
+    let (request_data, request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!request_fin, "ボディ送信前は FIN が交付されないこと");
     server
         .feed_stream(stream_id, &request_data, false)
         .expect("テスト用の処理に成功すること");
@@ -719,9 +1044,8 @@ fn response_stream_wt_stream_after_headers_is_frame_unexpected() {
     server
         .send_response(stream_id, &response, false)
         .expect("テスト用の処理に成功すること");
-    let (response_data, _) = server
-        .take_stream_data(stream_id)
-        .expect("テスト用の処理に成功すること");
+    let (response_data, response_fin) = take_all_stream_data(|| server.take_stream_data(stream_id));
+    assert!(!response_fin, "レスポンス FIN 前は FIN が交付されないこと");
     client
         .feed_stream(stream_id, &response_data, false)
         .expect("テスト用の処理に成功すること");
@@ -751,9 +1075,8 @@ fn response_stream_wt_stream_at_first_byte_is_frame_unexpected() {
     let stream_id = client
         .send_request(&request_headers(), false)
         .expect("テスト用の処理に成功すること");
-    let (request_data, _) = client
-        .take_stream_data(stream_id)
-        .expect("テスト用の処理に成功すること");
+    let (request_data, request_fin) = take_all_stream_data(|| client.take_stream_data(stream_id));
+    assert!(!request_fin, "ボディ送信前は FIN が交付されないこと");
     server
         .feed_stream(stream_id, &request_data, false)
         .expect("テスト用の処理に成功すること");
@@ -1002,9 +1325,7 @@ mod webtransport_buffering {
             server
                 .set_webtransport_transport_verified(true, true)
                 .expect("テスト用の transport parameter 検証に成功すること");
-            let (server_control, _) = server
-                .take_stream_data(3)
-                .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+            let (server_control, _) = take_all_stream_data(|| server.take_stream_data(3));
 
             let mut client =
                 ClientConnection::new(Settings::new().enable_webtransport_client(wt_settings));
@@ -1014,9 +1335,7 @@ mod webtransport_buffering {
             client
                 .set_webtransport_transport_verified(true, true)
                 .expect("テスト用の transport parameter 検証に成功すること");
-            let (client_control, _) = client
-                .take_stream_data(2)
-                .expect("テスト用のクライアント SETTINGS 取得に成功すること");
+            let (client_control, _) = take_all_stream_data(|| client.take_stream_data(2));
 
             client
                 .feed_stream(3, &server_control, false)
@@ -1083,10 +1402,7 @@ mod webtransport_buffering {
                 .client
                 .send_request(&connect_headers(), false)
                 .expect("draft-17 の CONNECT 送信に成功すること");
-            let (request, _) = self
-                .client
-                .take_stream_data(stream_id)
-                .expect("テスト用の CONNECT ヘッダー取得に成功すること");
+            let (request, _) = take_all_stream_data(|| self.client.take_stream_data(stream_id));
             self.server
                 .feed_stream(stream_id, &request, false)
                 .expect("draft-17 の CONNECT 受理に成功すること");
@@ -1108,10 +1424,7 @@ mod webtransport_buffering {
             self.server
                 .send_response(session_id, &response, false)
                 .expect("テスト用の 200 応答送信に成功すること");
-            self.server
-                .take_stream_data(session_id)
-                .expect("テスト用の 200 応答取得に成功すること")
-                .0
+            take_all_stream_data(|| self.server.take_stream_data(session_id)).0
         }
 
         /// 生成済みの 2xx レスポンスをクライアントに投入し、イベントを返す

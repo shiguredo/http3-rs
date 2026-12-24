@@ -1,16 +1,38 @@
 //! Property-Based Testing for HTTP/3 Connection (RFC 9114)
 //!
-//! get_stream_data のループ終了性とデータ完全性、0-RTT 再開時の WebTransport
-//! SETTINGS の減少検出が選択したドラフト版に依存すること、および WebTransport の
-//! 先行バッファリングがストリームの到着順や受信チャンクの分割に依存しないことを
-//! 検証する。
+//! take_stream_data のループ終了性とデータ完全性、get_stream_data +
+//! consume_stream_data の 2 段階 API でのデータ完全性、0-RTT 再開時の
+//! WebTransport SETTINGS の減少検出が選択したドラフト版に依存すること、および
+//! WebTransport の先行バッファリングがストリームの到着順や受信チャンクの分割に
+//! 依存しないことを検証する。
 
 use pbt::strategies::sample_len;
-use shiguredo_http3::frame::encode_frame;
+use shiguredo_http3::frame::{decode_frame_header, encode_frame};
 use shiguredo_http3::webtransport::{DraftVersion, Settings as WtSettings};
 use shiguredo_http3::{
     ClientConnection, Error, ErrorCode, Frame, Header, Settings, SettingsPayload, VarInt,
 };
+
+/// `take_stream_data` を FIN 交付または `None` まで繰り返し、全チャンクをまとめて返す
+///
+/// 送信バッファはチャンク単位でデータを返すため、1 回の呼び出しで全データが
+/// 取得できるとは限らない。制御ストリームなど FIN を持たないストリームは
+/// `None` が返るまで取得する。
+fn take_all_stream_data<F>(mut take: F) -> (Vec<u8>, bool)
+where
+    F: FnMut() -> Option<(Vec<u8>, bool)>,
+{
+    let mut data = Vec::new();
+    let mut fin = false;
+    while let Some((chunk, chunk_fin)) = take() {
+        data.extend_from_slice(&chunk);
+        fin = chunk_fin;
+        if fin {
+            break;
+        }
+    }
+    (data, fin)
+}
 
 /// リクエスト送信後の take_stream_data ループ用ヘルパー
 ///
@@ -37,13 +59,62 @@ fn drain_stream_data(
     (collected, iterations)
 }
 
+/// `get_stream_data` + `consume_stream_data` の 2 段階 API で全チャンクを取り出す
+///
+/// 収集したデータと反復回数を返す。FIN 交付または `None` で終了する。
+fn drain_stream_data_with_get(
+    conn: &mut ClientConnection,
+    stream_id: u64,
+    max_iterations: usize,
+) -> (Vec<u8>, usize) {
+    let mut collected = Vec::new();
+    let mut iterations = 0;
+
+    while iterations < max_iterations {
+        let Some((chunk, fin)) = conn.get_stream_data(stream_id) else {
+            break;
+        };
+        let len = chunk.len();
+        collected.extend_from_slice(chunk);
+        conn.consume_stream_data(stream_id, len);
+        iterations += 1;
+        if fin {
+            break;
+        }
+    }
+
+    (collected, iterations)
+}
+
+/// 送信フレーム列から DATA フレームのペイロードを連結して返す
+fn extract_data_payloads(frames: &[u8]) -> Vec<u8> {
+    let mut pos = 0;
+    let mut data = Vec::new();
+    while pos < frames.len() {
+        let header = decode_frame_header(&frames[pos..])
+            .expect("送信フレームのヘッダーをデコードできること");
+        let total_len = header.total_len().expect("フレーム長が usize に収まること");
+        assert!(
+            total_len <= frames.len() - pos,
+            "フレーム長が残りのバイト数を超えないこと"
+        );
+        let payload_start = pos + header.header_len();
+        let payload_end = pos + total_len;
+        if header.frame_type().get() == 0x00 {
+            data.extend_from_slice(&frames[payload_start..payload_end]);
+        }
+        pos += total_len;
+    }
+    data
+}
+
 // =============================================================================
-// get_stream_data Termination Properties
+// take_stream_data / get_stream_data Termination Properties
 // =============================================================================
 
-/// Property: 任意サイズのボディで get_stream_data ループが有限回で終了する
+/// Property: 任意サイズのボディで take_stream_data ループが有限回で終了する
 #[test]
-fn prop_get_stream_data_terminates() -> noprop::TestResult {
+fn prop_take_stream_data_terminates() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("PROP_CONNECTION_SEED")?;
     let mut runner = noprop::Runner::new(seed);
     runner.run(256, |ctx| {
@@ -72,7 +143,7 @@ fn prop_get_stream_data_terminates() -> noprop::TestResult {
 
         assert!(
             iterations < 10,
-            "get_stream_data ループが 10 回以内に終了しなかった (iterations={})",
+            "take_stream_data ループが 10 回以内に終了しなかった (iterations={})",
             iterations
         );
         Ok(())
@@ -80,9 +151,10 @@ fn prop_get_stream_data_terminates() -> noprop::TestResult {
     Ok(())
 }
 
-/// Property: ループで収集したデータ長が元のフレームデータ長と一致する (データ欠損なし)
+/// Property: take_stream_data ループで収集した DATA フレームのペイロードが
+/// 送信したボディと一致する (データ欠損・順序入れ替わりなし)
 #[test]
-fn prop_get_stream_data_all_data_collected() -> noprop::TestResult {
+fn prop_take_stream_data_all_data_collected() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("PROP_CONNECTION_SEED")?;
     let mut runner = noprop::Runner::new(seed);
     // sample_len は 0/1/上限を 1/5 で選ぶ。3 境界なら空の p=1/15、
@@ -91,7 +163,10 @@ fn prop_get_stream_data_all_data_collected() -> noprop::TestResult {
     let nonempty_body = std::cell::Cell::new(0usize);
     runner.run(256, |ctx| {
         let body_len = sample_len(ctx, 0..=8191);
-        let body = vec![0xCDu8; body_len];
+        // 位置で値が変わるバイト列にして、順序の入れ替わりも検出できるようにする
+        let body: Vec<u8> = (0..body_len)
+            .map(|i| (i.wrapping_mul(37) + 0xCD) as u8)
+            .collect();
 
         let mut client = ClientConnection::with_default_settings();
         client.set_control_stream_id(2).expect("test must succeed");
@@ -112,12 +187,11 @@ fn prop_get_stream_data_all_data_collected() -> noprop::TestResult {
 
         let (collected, _iterations) = drain_stream_data(&mut client, stream_id, 10);
 
-        // 収集データにはフレームヘッダーも含まれるため、ボディ長以上であることを検証
-        assert!(
-            collected.len() >= body_len,
-            "収集データ長 {} がボディ長 {} より小さい",
-            collected.len(),
-            body_len
+        let extracted = extract_data_payloads(&collected);
+        assert!(!collected.is_empty(), "HEADERS フレームが取得できること");
+        assert_eq!(
+            extracted, body,
+            "DATA フレームのペイロードが送信したボディと一致しない"
         );
         if body_len == 0 {
             empty_body.set(empty_body.get() + 1);
@@ -131,6 +205,57 @@ fn prop_get_stream_data_all_data_collected() -> noprop::TestResult {
     Ok(())
 }
 
+/// Property: get_stream_data + consume_stream_data の 2 段階 API でも
+/// チャンクを順に取り出して DATA フレームのペイロードが欠落しない
+#[test]
+fn prop_get_stream_data_with_consume_collects_body() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("PROP_CONNECTION_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(256, |ctx| {
+        let body_len = sample_len(ctx, 0..=8191);
+        // 位置で値が変わるバイト列にして、順序の入れ替わりも検出できるようにする
+        let body: Vec<u8> = (0..body_len)
+            .map(|i| (i.wrapping_mul(53) + 0xA5) as u8)
+            .collect();
+
+        let mut client = ClientConnection::with_default_settings();
+        client.set_control_stream_id(2).expect("テスト用の処理に成功すること");
+
+        let request_headers = vec![
+            Header::new(b":method", b"POST").expect("テスト用の処理に成功すること"),
+            Header::new(b":path", b"/").expect("テスト用の処理に成功すること"),
+            Header::new(b":scheme", b"https").expect("テスト用の処理に成功すること"),
+            Header::new(b":authority", b"example.com").expect("テスト用の処理に成功すること"),
+        ];
+
+        let stream_id = client
+            .send_request(&request_headers, false)
+            .expect("テスト用の処理に成功すること");
+        client
+            .send_body(stream_id, &body, true)
+            .expect("テスト用の処理に成功すること");
+
+        let (collected, iterations) = drain_stream_data_with_get(&mut client, stream_id, 20);
+        assert!(
+            iterations < 20,
+            "get_stream_data + consume_stream_data のループが 20 回以内に終了しなかった (iterations={})",
+            iterations
+        );
+        assert_eq!(
+            extract_data_payloads(&collected),
+            body,
+            "2 段階 API で取得した DATA フレームのペイロードが送信したボディと一致しない"
+        );
+        // FIN 交付後は get_stream_data が None を返す
+        assert!(
+            client.get_stream_data(stream_id).is_none(),
+            "2 段階 API の FIN 交付後は get_stream_data が None を返すこと"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Property: FIN 交付後に get_stream_data が None を返す
 ///
 /// drain_stream_data はデータ交付 → FIN 交付 → None の順でループを抜けるため、
@@ -138,7 +263,7 @@ fn prop_get_stream_data_all_data_collected() -> noprop::TestResult {
 /// (FIN はデータ全消費後の追加呼び出しで交付されるため、全データ消費直後の
 ///  get_stream_data は (空, fin=true) を返す)
 #[test]
-fn prop_get_stream_data_returns_none_after_consume() -> noprop::TestResult {
+fn prop_take_stream_data_leaves_get_stream_data_none() -> noprop::TestResult {
     let seed = noprop::seed_from_env_or_time("PROP_CONNECTION_SEED")?;
     let mut runner = noprop::Runner::new(seed);
     runner.run(256, |ctx| {
@@ -339,7 +464,7 @@ mod webtransport_buffering {
         ClientConnection, Event, Header, ServerConnection, Settings, WebTransportEvent,
     };
 
-    use super::wt_settings;
+    use super::{take_all_stream_data, wt_settings};
 
     /// 本モジュールのテストで使うセッション ID
     ///
@@ -380,9 +505,11 @@ mod webtransport_buffering {
         server
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (server_control, _) = server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+        let (server_control, _) = take_all_stream_data(|| server.take_stream_data(3));
+        assert!(
+            !server_control.is_empty(),
+            "サーバーの SETTINGS が生成されること"
+        );
 
         let mut client =
             ClientConnection::new(Settings::new().enable_webtransport_client(draft17_settings()));
@@ -392,9 +519,11 @@ mod webtransport_buffering {
         client
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (client_control, _) = client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること");
+        let (client_control, _) = take_all_stream_data(|| client.take_stream_data(2));
+        assert!(
+            !client_control.is_empty(),
+            "クライアントの SETTINGS が生成されること"
+        );
 
         client
             .feed_stream(3, &server_control, false)
@@ -456,9 +585,8 @@ mod webtransport_buffering {
         let stream_id = client
             .send_request(&connect_headers(), false)
             .expect("draft-17 の CONNECT 送信に成功すること");
-        let (request, _) = client
-            .take_stream_data(stream_id)
-            .expect("テスト用の CONNECT ヘッダー取得に成功すること");
+        let (request, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
+        assert!(!request.is_empty(), "CONNECT の HEADERS が生成されること");
         server
             .feed_stream(stream_id, &request, false)
             .expect("draft-17 の CONNECT 受理に成功すること");
@@ -475,10 +603,12 @@ mod webtransport_buffering {
         server
             .send_response(session_id, &response, false)
             .expect("テスト用の 200 応答送信に成功すること");
-        server
-            .take_stream_data(session_id)
-            .expect("テスト用の 200 応答取得に成功すること")
-            .0
+        let (response_data, _) = take_all_stream_data(|| server.take_stream_data(session_id));
+        assert!(
+            !response_data.is_empty(),
+            "200 応答の HEADERS が生成されること"
+        );
+        response_data
     }
 
     /// 2xx レスポンスをクライアントに投入し、クライアントのイベントを返す

@@ -128,7 +128,7 @@ impl Client {
     pub fn send_request_with_body(&mut self, headers: &[Header], body: Vec<u8>) -> Result<u64> {
         let stream_id = self.h3.send_request(headers, false)?;
         self.open_bidi_stream_for(stream_id)?;
-        self.h3.send_body(stream_id, &body, true)?;
+        self.h3.send_body_vec(stream_id, body, true)?;
         Ok(stream_id)
     }
 

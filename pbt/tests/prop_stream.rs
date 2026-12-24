@@ -1,7 +1,119 @@
-//! Property-Based Testing for HTTP/3 ストリーム (RFC 9114 Section 6)
+//! Property-Based Testing for HTTP/3 ストリーム (RFC 9114 Section 6) と送信バッファ
+
+use std::collections::VecDeque;
 
 use pbt::strategies::sample_varint_raw_in;
-use shiguredo_http3::stream::{StreamKind, StreamState, UniStreamType};
+use shiguredo_http3::stream::{SendBuffer, StreamKind, StreamState, UniStreamType};
+
+// =============================================================================
+// (a) SendBuffer のチャンク操作がデータを欠落・重複なく保持する
+// =============================================================================
+
+/// Property: push / push_vec / consume / take / peek の任意の操作列で、
+/// SendBuffer がモデルのチャンク境界どおりにデータを返す
+#[test]
+fn prop_send_buffer_preserves_data_order() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("PROP_STREAM_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+    runner.run(256, |ctx| {
+        let op_count = noprop::sample_usize_in(ctx, 0..=24);
+        let mut buf = SendBuffer::new();
+        // チャンク境界を保持するモデル。先頭チャンクの消費済みオフセットも持つ
+        let mut model: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut consumed: usize = 0;
+
+        for _ in 0..op_count {
+            match noprop::sample_choice(ctx, &[0u8, 1, 2, 3, 4]) {
+                0 => {
+                    let len = noprop::sample_usize_in(ctx, 0..=16);
+                    let data = noprop::sample_bytes_vec(ctx, len);
+                    buf.push(&data);
+                    if !data.is_empty() {
+                        model.push_back(data);
+                    }
+                }
+                1 => {
+                    let len = noprop::sample_usize_in(ctx, 0..=16);
+                    let data = noprop::sample_bytes_vec(ctx, len);
+                    buf.push_vec(data.clone());
+                    if !data.is_empty() {
+                        model.push_back(data);
+                    }
+                }
+                2 => {
+                    let pending: usize = model.iter().map(Vec::len).sum::<usize>() - consumed;
+                    let len = if pending == 0 {
+                        0
+                    } else {
+                        noprop::sample_usize_in(ctx, 0..=pending)
+                    };
+                    buf.consume(len);
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let Some(front) = model.front() else {
+                            break;
+                        };
+                        let available = front.len() - consumed;
+                        if remaining >= available {
+                            remaining -= available;
+                            model.pop_front();
+                            consumed = 0;
+                        } else {
+                            consumed += remaining;
+                            remaining = 0;
+                        }
+                    }
+                }
+                3 => {
+                    // peek は先頭チャンクの未消費データだけを返す
+                    let expected = model.front().map(|front| &front[consumed..]).unwrap_or(&[]);
+                    assert_eq!(buf.peek(), expected, "peek が先頭チャンクと一致しない");
+                }
+                _ => {
+                    // take は先頭チャンクの未消費データだけを返す
+                    let expected = model
+                        .pop_front()
+                        .map(|front| front[consumed..].to_vec())
+                        .unwrap_or_default();
+                    consumed = 0;
+                    assert_eq!(buf.take(), expected, "take が先頭チャンクと一致しない");
+                }
+            }
+            assert_eq!(
+                buf.has_pending(),
+                model.iter().any(|chunk| !chunk.is_empty()),
+                "送信待ちの有無がモデルと一致しない"
+            );
+            assert_eq!(
+                buf.is_data_consumed(),
+                model.iter().all(Vec::is_empty),
+                "データ消費済みかがモデルと一致しない"
+            );
+        }
+
+        // 残りをすべて取り出し、モデルのチャンク境界どおりに一致することを確認する
+        let mut expected = Vec::new();
+        while let Some(front) = model.pop_front() {
+            expected.extend_from_slice(&front[consumed..]);
+            consumed = 0;
+        }
+        let mut collected = Vec::new();
+        loop {
+            let taken = buf.take();
+            if taken.is_empty() {
+                break;
+            }
+            collected.extend_from_slice(&taken);
+        }
+        assert_eq!(
+            collected, expected,
+            "取り出した全データがモデルと一致しない"
+        );
+        assert!(!buf.has_pending(), "全取り出し後は送信待ちデータがない");
+        Ok(())
+    })?;
+    Ok(())
+}
 
 // =============================================================================
 // (b) Reset は全ての状態から遷移可能で、Reset 後は send/receive 不可

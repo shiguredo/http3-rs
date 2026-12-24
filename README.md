@@ -56,13 +56,32 @@ let stream_id = conn.send_request(&[
     Header::new(b":authority", b"example.com")?,
 ], true)?;
 
-// 送信データを取得して QUIC で送信
-// while let Some((data, fin)) = conn.take_stream_data(stream_id) { ... }
+// 送信データはチャンク単位で返る。FIN が交付されるまで繰り返し取得して QUIC で送信する
+// while let Some((data, fin)) = conn.take_stream_data(stream_id) {
+//     if !data.is_empty() {
+//         // QUIC で data を送信
+//     }
+//     if fin {
+//         // QUIC で FIN を送信して終了
+//         break;
+//     }
+// }
 
 // QUIC から受信したデータを入力してイベントを処理
 // conn.feed_stream(stream_id, &response_data, fin)?;
 // while let Some(event) = conn.poll_event()? { ... }
 ```
+
+`take_stream_data` はリクエスト / 制御ストリームでは送信バッファの先頭チャンクだけを
+返し、FIN を設定したストリームではデータ消費後の追加呼び出しで `(空, fin=true)` を
+交付します。FIN が交付されるまで、または `None` が返るまで繰り返してください
+(FIN 交付後は `None` を返します)。QPACK エンコーダー / デコーダーストリームでは
+保留中の全データを 1 回で返します。`get_stream_data` と `consume_stream_data` を
+組み合わせる場合も、`get_stream_data` はリクエスト / 制御ストリームでは先頭
+チャンクだけを返します。
+
+ボディを既に所有している場合は、`send_body_vec` を使うとペイロードをコピーせずに
+送信バッファへ積めます。
 
 ### サーバー (リクエスト受信、レスポンス送信)
 

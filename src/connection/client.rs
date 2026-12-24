@@ -106,6 +106,10 @@ impl ClientConnection {
 
     /// ストリームの送信データを取得
     ///
+    /// 返却単位は先頭チャンク。リクエスト / 制御ストリームでは先頭チャンクだけを
+    /// 返すため、呼び出し側は `consume_stream_data` で消費しながら FIN / `None` まで
+    /// 繰り返す。QPACK エンコーダー / デコーダーストリームでは保留中の全データを返す。
+    ///
     /// FIN はデータが全て消費された後の追加呼び出しで `(空, fin=true)` として交付され、
     /// 交付後は取得できない (FIN は 1 回だけ交付される)。(RFC 9114 Section 4.1)
     pub fn get_stream_data(&mut self, stream_id: u64) -> Option<(&[u8], bool)> {
@@ -114,7 +118,12 @@ impl ClientConnection {
 
     /// ストリームデータを取得して内部バッファから消費する
     ///
-    /// FIN を設定していないストリームでは送信バッファの全データが 1 回の呼び出しで返る。
+    /// 返却単位は先頭チャンク。リクエスト / 制御ストリームでは先頭チャンクだけを
+    /// 返すため、呼び出し側は FIN が交付されるか `take_stream_data` が `None` を返す
+    /// まで繰り返す。QPACK エンコーダー / デコーダーストリームでは保留中の全データを返す。
+    /// 部分消費が残っていない場合は所有権で返してコピーしない。先頭チャンクに部分消費が
+    /// 残っている場合だけ、残りを `Vec` に詰めるコピーが 1 回発生する。
+    ///
     /// FIN を設定済みのストリームでは、データが全て返った後の追加呼び出しで
     /// `(空, fin=true)` が返り、FIN 交付後は `None` を返す (FIN は 1 回だけ交付される)。
     /// 送信方向クローズ (FIN) を QUIC 層へ渡すためにはデータ消費後にもう一度呼び出すこと
@@ -148,11 +157,25 @@ impl ClientConnection {
 
     /// ボディを送信
     ///
+    /// ペイロードが 4 KiB 以下の場合はフレームヘッダーと 1 チャンクにまとめ、
+    /// 4 KiB を超える場合はヘッダーとペイロードを別チャンクに積む。
+    ///
     /// `fin=true` の場合は送信方向クローズ (FIN) を設定する。FIN はデータが全て
     /// 消費された後に `get_stream_data` / `take_stream_data` を再度呼び出したときに
     /// 交付される (RFC 9114 Section 4.1)。
     pub fn send_body(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), Error> {
         self.inner.send_body(stream_id, data, fin)
+    }
+
+    /// ボディを所有権ごと送信
+    ///
+    /// ペイロードの `Vec` はコピーせず、フレームヘッダーと別チャンクとして積む。
+    /// 4 KiB 以下のペイロードでもコピーを避けるためヘッダーとペイロードを分ける。
+    /// 空のペイロードでは DATA フレームを積まない。
+    /// `fin=true` の場合は送信方向クローズ (FIN) を設定し、データ全消費後の追加
+    /// 呼び出しで FIN が交付される (RFC 9114 Section 4.1)。
+    pub fn send_body_vec(&mut self, stream_id: u64, data: Vec<u8>, fin: bool) -> Result<(), Error> {
+        self.inner.send_body_vec(stream_id, data, fin)
     }
 
     /// ピア設定を取得

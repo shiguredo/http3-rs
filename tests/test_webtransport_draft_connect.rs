@@ -21,6 +21,11 @@ use shiguredo_http3::{
     WtSetupError, webtransport,
 };
 
+#[path = "helpers/stream_data.rs"]
+mod stream_data;
+
+use stream_data::take_all_stream_data;
+
 fn vi(value: u64) -> VarInt {
     VarInt::new(value).expect("test must succeed")
 }
@@ -66,8 +71,7 @@ fn build_draft02_client_ctrl() -> Vec<u8> {
     };
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-07 クライアントの SETTINGS を持つ Connection を作成し、
@@ -83,8 +87,7 @@ fn build_draft07_client_ctrl() -> Vec<u8> {
     };
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-14 クライアントの SETTINGS を持つ Connection を作成し、
@@ -102,8 +105,7 @@ fn build_draft14_client_ctrl_with_ecp() -> Vec<u8> {
         .enable_webtransport_server(wt);
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-14 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL なし)
@@ -121,8 +123,7 @@ fn build_draft14_client_ctrl_without_ecp() -> Vec<u8> {
     };
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-15 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL あり)
@@ -133,8 +134,7 @@ fn build_draft15_client_ctrl_with_ecp() -> Vec<u8> {
         .enable_webtransport_server(wt);
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-15 クライアントの SETTINGS (ENABLE_CONNECT_PROTOCOL なし)
@@ -148,8 +148,7 @@ fn build_draft15_client_ctrl_without_ecp() -> Vec<u8> {
     };
     let mut client = shiguredo_http3::ClientConnection::new(settings);
     client.set_control_stream_id(2).expect("test must succeed");
-    let (ctrl, _) = client.take_stream_data(2).expect("test must succeed");
-    ctrl
+    take_all_stream_data(|| client.take_stream_data(2)).0
 }
 
 /// draft-02 / 07 / 14 / 15 / 16 に対応するサーバーを構築する
@@ -169,7 +168,7 @@ fn setup_server(reset_stream_at: bool) -> ServerConnection {
         .set_webtransport_transport_verified(true, reset_stream_at)
         .expect("test must succeed");
     // サーバーの制御ストリームデータを消費
-    let _ = server.take_stream_data(3).expect("test must succeed");
+    let _ = take_all_stream_data(|| server.take_stream_data(3));
     server
 }
 
@@ -296,7 +295,7 @@ mod draft07 {
         };
         let mut client = shiguredo_http3::ClientConnection::new(settings);
         client.set_control_stream_id(2).expect("test must succeed");
-        let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
 
         let mut server = setup_server(true);
         feed_client_settings(&mut server, &client_ctrl);
@@ -458,9 +457,7 @@ mod common {
         server
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let _ = server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+        let _ = take_all_stream_data(|| server.take_stream_data(3));
 
         let client_wt = webtransport::Settings::new()
             .wt_enabled_draft17(vi(1))
@@ -471,9 +468,7 @@ mod common {
         client
             .set_control_stream_id(2)
             .expect("テスト用の制御ストリーム設定に成功すること");
-        let (client_ctrl, _) = client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
         feed_client_settings(&mut server, &client_ctrl);
 
         let headers = wt_connect_headers(DraftVersion::Draft02);
@@ -494,7 +489,7 @@ mod common {
         };
         let mut client = shiguredo_http3::ClientConnection::new(settings);
         client.set_control_stream_id(2).expect("test must succeed");
-        let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
 
         let mut server = setup_server(false);
         feed_client_settings(&mut server, &client_ctrl);
@@ -516,7 +511,7 @@ mod common {
             .enable_connect_protocol(true);
         let mut client = shiguredo_http3::ClientConnection::new(settings);
         client.set_control_stream_id(2).expect("test must succeed");
-        let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
 
         let mut server = setup_server(false);
         feed_client_settings(&mut server, &client_ctrl);
@@ -563,7 +558,7 @@ mod common {
         let mut server = ServerConnection::new(settings);
         server.set_control_stream_id(3).expect("test must succeed");
         // set_webtransport_transport_verified を呼ばない
-        let _ = server.take_stream_data(3).expect("test must succeed");
+        let _ = take_all_stream_data(|| server.take_stream_data(3));
 
         let client_ctrl = build_draft07_client_ctrl();
         feed_client_settings(&mut server, &client_ctrl);
@@ -587,7 +582,7 @@ mod common {
             .enable_connect_protocol(true);
         let mut client = shiguredo_http3::ClientConnection::new(settings);
         client.set_control_stream_id(2).expect("test must succeed");
-        let (client_ctrl, _) = client.take_stream_data(2).expect("test must succeed");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
         feed_client_settings(&mut server, &client_ctrl);
 
         let headers = vec![
@@ -668,7 +663,7 @@ mod no_flow_control_single_session {
             .enable_webtransport_server(server_wt);
         let mut server = ServerConnection::new(server_settings);
         server.set_control_stream_id(3).expect("test must succeed");
-        let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+        let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
         // クライアントにサーバー制御ストリームを feed して peer SETTINGS を確定
         client
@@ -751,7 +746,7 @@ mod wt_protocol_without_available_protocols {
         client
             .set_webtransport_transport_verified(true, true)
             .expect("test must succeed");
-        let _ = client.take_stream_data(2).expect("test must succeed");
+        let _ = take_all_stream_data(|| client.take_stream_data(2));
 
         // サーバーの SETTINGS を構築して feed
         let server_wt = webtransport::Settings::new()
@@ -765,7 +760,7 @@ mod wt_protocol_without_available_protocols {
             .enable_webtransport_server(server_wt);
         let mut server = ServerConnection::new(server_settings);
         server.set_control_stream_id(3).expect("test must succeed");
-        let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+        let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
         client
             .feed_stream(3, &server_ctrl, false)
             .expect("test must succeed");
@@ -777,7 +772,7 @@ mod wt_protocol_without_available_protocols {
             .send_request(&headers, false)
             .expect("test must succeed");
         // 送信バッファを取り出して破棄 (peer に送らない)
-        let _ = client.take_stream_data(stream_id);
+        let _ = take_all_stream_data(|| client.take_stream_data(stream_id));
 
         // 偽の 2xx + WT-Protocol レスポンスをクライアントに feed する
         let response = vec![
@@ -900,7 +895,7 @@ mod protocol_draft_alignment {
             .enable_webtransport_server(server_wt);
         let mut server = ServerConnection::new(server_settings);
         server.set_control_stream_id(3).expect("test must succeed");
-        let (server_ctrl, _) = server.take_stream_data(3).expect("test must succeed");
+        let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
         let client_wt = webtransport::Settings::new().wt_enabled(vi(1));
         let client_settings = Settings::new()
@@ -1292,9 +1287,7 @@ mod draft17_connect {
         server
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (server_ctrl, _) = server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+        let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
         let mut client = shiguredo_http3::ClientConnection::new(draft17_client_settings());
         client
@@ -1303,9 +1296,7 @@ mod draft17_connect {
         client
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (client_ctrl, _) = client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
 
         client
             .feed_stream(3, &server_ctrl, false)
@@ -1335,9 +1326,7 @@ mod draft17_connect {
         let stream_id = client
             .send_request(&headers, false)
             .expect("draft-17 の CONNECT 送信に成功すること");
-        let (request, _) = client
-            .take_stream_data(stream_id)
-            .expect("テスト用の CONNECT ヘッダー取得に成功すること");
+        let (request, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
         server
             .feed_stream(stream_id, &request, false)
             .expect("draft-17 の CONNECT 受理に成功すること");
@@ -1390,9 +1379,7 @@ mod draft17_connect {
         server
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (server_ctrl, _) = server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+        let (server_ctrl, _) = take_all_stream_data(|| server.take_stream_data(3));
 
         let client_wt = webtransport::Settings::new()
             .wt_enabled(vi(1))
@@ -1408,9 +1395,7 @@ mod draft17_connect {
         client
             .set_webtransport_transport_verified(true, true)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let (client_ctrl, _) = client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること");
+        let (client_ctrl, _) = take_all_stream_data(|| client.take_stream_data(2));
 
         client
             .feed_stream(3, &server_ctrl, false)
@@ -1505,9 +1490,7 @@ mod draft17_connect {
         server
             .set_webtransport_transport_verified(true, reset_stream_at)
             .expect("テスト用の transport parameter 検証に成功すること");
-        let _ = server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること");
+        let _ = take_all_stream_data(|| server.take_stream_data(3));
 
         let (client_ctrl, _) = {
             let mut client = shiguredo_http3::ClientConnection::new(
@@ -1516,9 +1499,7 @@ mod draft17_connect {
             client
                 .set_control_stream_id(2)
                 .expect("テスト用の制御ストリーム設定に成功すること");
-            client
-                .take_stream_data(2)
-                .expect("テスト用のクライアント SETTINGS 取得に成功すること")
+            take_all_stream_data(|| client.take_stream_data(2))
         };
         server
             .feed_stream(2, &client_ctrl, false)
@@ -1687,18 +1668,12 @@ mod version_selection {
 
     /// クライアントの制御ストリーム (SETTINGS) を取り出す
     fn take_client_control(client: &mut ClientConnection) -> Vec<u8> {
-        client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること")
-            .0
+        take_all_stream_data(|| client.take_stream_data(2)).0
     }
 
     /// サーバーの制御ストリーム (SETTINGS) を取り出す
     fn take_server_control(server: &mut ServerConnection) -> Vec<u8> {
-        server
-            .take_stream_data(3)
-            .expect("テスト用のサーバー SETTINGS 取得に成功すること")
-            .0
+        take_all_stream_data(|| server.take_stream_data(3)).0
     }
 
     /// サーバーとクライアントの SETTINGS を交換する
@@ -1725,10 +1700,7 @@ mod version_selection {
         client
             .set_control_stream_id(2)
             .expect("テスト用の制御ストリーム設定に成功すること");
-        client
-            .take_stream_data(2)
-            .expect("テスト用のクライアント SETTINGS 取得に成功すること")
-            .0
+        take_all_stream_data(|| client.take_stream_data(2)).0
     }
 
     /// 指定した版のトークンで CONNECT を構築し、サーバーに流し込む
@@ -1756,9 +1728,7 @@ mod version_selection {
             .to_headers()
             .expect("テスト用の CONNECT ヘッダー作成に成功すること");
         let stream_id = client.send_request(&headers, false)?;
-        let (request, _) = client
-            .take_stream_data(stream_id)
-            .expect("テスト用の CONNECT ヘッダー取得に成功すること");
+        let (request, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
         server.feed_stream(stream_id, &request, false)?;
         Ok(stream_id)
     }
@@ -1785,9 +1755,7 @@ mod version_selection {
         let stream_id = send_connect_via_client(server, client, draft)
             .expect("テスト用の WT CONNECT が受理されること");
         accept_connect(server, stream_id);
-        let (response, _) = server
-            .take_stream_data(stream_id)
-            .expect("テスト用の 200 応答取得に成功すること");
+        let (response, _) = take_all_stream_data(|| server.take_stream_data(stream_id));
         client
             .feed_stream(stream_id, &response, false)
             .expect("テスト用の 200 応答受信に成功すること");
@@ -2556,9 +2524,7 @@ mod wt_stream_handling {
             let stream_id = client
                 .send_request(&headers, false)
                 .expect("テスト用のリクエスト送信に成功すること");
-            let (request_data, _) = client
-                .take_stream_data(stream_id)
-                .expect("テスト用のリクエストデータ取得に成功すること");
+            let (request_data, _) = take_all_stream_data(|| client.take_stream_data(stream_id));
             server
                 .feed_stream(stream_id, &request_data, false)
                 .expect("リクエストの受信に成功すること");
